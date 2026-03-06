@@ -1,0 +1,870 @@
+#!/usr/bin/env python3
+"""
+Hausa Ultravox LLM Server - Standalone version for Vast.ai
+
+This is a standalone WebSocket server adapted from hausa-main-realtime.py
+for running on Vast.ai with 2x A100 GPUs.
+
+Features:
+- WebSocket streaming at /v1/realtime
+- Direct audio input via vLLM multimodal
+- Tool calling via <tool> tag parsing
+- System prompt support
+- Stage management for multi-turn conversations
+- Whisper transcription (parallel on CPU)
+
+Usage:
+    python hausa_llm_server.py [--port 8000] [--host 0.0.0.0]
+"""
+
+import asyncio
+import base64
+import json
+import argparse
+import re
+import uuid
+import io
+from typing import AsyncGenerator, Optional
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import librosa
+import soundfile as sf
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+import uvicorn
+
+# Model configuration
+MODEL_NAME = "vaghawan/hausa-ultravox-stage2-last"
+N_GPU = 2
+WHISPER_MODEL = "large-v3"
+
+# Global model instances (initialized on startup)
+llm = None
+tokenizer = None
+whisper = None
+default_sampling_params = None
+
+
+def init_models():
+    """Initialize vLLM and Whisper models."""
+    global llm, tokenizer, whisper, default_sampling_params
+    
+    import time
+    from vllm import LLM, SamplingParams
+    from transformers import AutoTokenizer
+    from faster_whisper import WhisperModel
+    
+    start = time.time()
+    
+    print(f"[{time.time()-start:.1f}s] Loading tokenizer...")
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, trust_remote_code=True)
+    print(f"[{time.time()-start:.1f}s] Tokenizer loaded!")
+    
+    print(f"[{time.time()-start:.1f}s] Initializing vLLM engine ({MODEL_NAME} on {N_GPU}x GPUs)...")
+    llm = LLM(
+        model=MODEL_NAME,
+        trust_remote_code=True,
+        tensor_parallel_size=N_GPU,
+        max_model_len=8192,
+        max_num_seqs=8,
+        gpu_memory_utilization=0.90,
+        limit_mm_per_prompt={"audio": 1},
+        dtype="bfloat16",
+        enforce_eager=True,  # Prevent CUDA graph hangs with TP
+    )
+    print(f"[{time.time()-start:.1f}s] vLLM engine loaded!")
+    
+    default_sampling_params = SamplingParams(
+        temperature=0.7,
+        top_p=0.95,
+        max_tokens=256,
+        repetition_penalty=1.2,
+    )
+    
+    print(f"[{time.time()-start:.1f}s] Loading Whisper model: {WHISPER_MODEL}...")
+    whisper = WhisperModel(
+        WHISPER_MODEL,
+        device="cpu",
+        compute_type="int8",
+        num_workers=4,
+    )
+    print(f"[{time.time()-start:.1f}s] Whisper loaded on CPU")
+    
+    print(f"[{time.time()-start:.1f}s] ✓ Ready: {MODEL_NAME} on {N_GPU}x GPUs with vLLM")
+
+
+# Base system instructions
+BASE_SYSTEM_INSTRUCTIONS = """## VOICE INTERACTION GUIDELINES
+
+**Response Style:**
+- Keep responses SHORT and conversational (1-3 sentences typically)
+- Speak naturally as if talking on the phone
+- NEVER use markdown, bullet points, numbered lists, or text formatting
+- Use natural speech patterns: contractions, filler words when appropriate
+
+**Audio Handling:**
+- NEVER output annotations like (noise), (laughs), (laughter), (music), (cough), [inaudible], etc.
+- If audio is unclear, say something like "Sorry, I didn't catch that. Could you repeat?"
+
+**Conversation Flow:**
+- Listen actively - acknowledge what the user said before responding
+- Ask ONE question at a time
+- Use brief confirmations: "Got it", "Okay", "Sure", "Right"
+
+**Information Handling:**
+- NEVER make up information - if you don't know, say so
+- Don't promise actions you can't perform
+
+---
+
+"""
+
+
+def build_tool_prompt(tools_list):
+    """Build tool instructions for the system prompt."""
+    if not tools_list:
+        return ""
+    
+    tool_docs = []
+    for tool in tools_list:
+        params = tool.get("parameters", {}).get("properties", {})
+        required = tool.get("parameters", {}).get("required", [])
+        param_docs = []
+        for name, schema in params.items():
+            req = "(required)" if name in required else "(optional)"
+            param_type = schema.get("type", "any")
+            description = schema.get("description", "")
+            
+            type_info = param_type
+            if "enum" in schema:
+                type_info = f"one of: {schema['enum']}"
+            
+            param_docs.append(f"    - {name} ({type_info}) {req}: {description}")
+        
+        tool_docs.append(f"""
+- {tool['name']}: {tool.get('description', '')}
+  Parameters:
+{chr(10).join(param_docs) if param_docs else '    (none)'}""")
+    
+    return f"""
+
+## TOOLS
+You have access to tools. When you need to perform an action, use a tool.
+
+To call a tool, respond with EXACTLY this format on a single line:
+<tool>{{"name": "tool_name", "args": {{"param": "value"}}}}</tool>
+
+Available tools:
+{''.join(tool_docs)}
+
+IMPORTANT RULES:
+1. When you decide to use a tool, output ONLY the <tool>...</tool> line, nothing else.
+2. After I give you the tool result, continue the conversation naturally.
+3. Only call tools when the user's request requires it.
+4. If no tool is needed, just respond normally without any <tool> tags.
+"""
+
+
+def parse_tool_call(text):
+    """Parse tool call from LLM response."""
+    # Strategy 1: <tool>...</tool> format
+    tool_tag_pattern = r'<tool>\s*(\{.*?\})\s*</tool>'
+    match = re.search(tool_tag_pattern, text, re.DOTALL)
+    if match:
+        try:
+            parsed = json.loads(match.group(1))
+            return {
+                "name": parsed.get("name"),
+                "arguments": parsed.get("args", parsed.get("arguments", {}))
+            }
+        except json.JSONDecodeError:
+            pass
+    
+    # Strategy 2: {"tool_call": ...} format (fallback)
+    old_pattern = r'\{[\s]*"tool_call"[\s]*:[\s]*(\{[^}]+\})[\s]*\}'
+    match = re.search(old_pattern, text, re.DOTALL)
+    if match:
+        try:
+            inner = json.loads(match.group(1))
+            return inner
+        except json.JSONDecodeError:
+            pass
+    
+    # Strategy 3: Any JSON with "name" and "args"/"arguments"
+    json_pattern = r'\{[^{}]*"name"[^{}]*\}'
+    for match in re.finditer(json_pattern, text):
+        try:
+            parsed = json.loads(match.group())
+            if "name" in parsed and ("args" in parsed or "arguments" in parsed):
+                return {
+                    "name": parsed.get("name"),
+                    "arguments": parsed.get("args", parsed.get("arguments", {}))
+                }
+        except json.JSONDecodeError:
+            continue
+    
+    return None
+
+
+def validate_tool_call(tool_call, available_tools):
+    """Validate that a tool call is valid against available tools."""
+    if not tool_call or not tool_call.get("name"):
+        return False, "No tool name provided"
+    
+    tool_name = tool_call["name"]
+    tool_def = next((t for t in available_tools if t["name"] == tool_name), None)
+    
+    if not tool_def:
+        print(f"Tool validation failed: '{tool_name}' not in available tools")
+        return False, f"Unknown tool: {tool_name}"
+    
+    print(f"Tool call validated: {tool_name}")
+    return True, None
+
+
+def clean_response(text):
+    """Clean noise patterns from response."""
+    noise_patterns = ["(noise)", "(laughs)", "(laughter)", "(music)", "[noise]", "(applause)", "(cough)"]
+    clean_text = text
+    for noise in noise_patterns:
+        clean_text = clean_text.replace(noise, "")
+    return " ".join(clean_text.split())
+
+
+def transcribe_sync(audio_path: str, language: str = None) -> dict:
+    """Synchronous transcription with Whisper."""
+    segments, info = whisper.transcribe(
+        audio_path,
+        language=language,
+        beam_size=5,
+        vad_filter=True,
+    )
+    
+    segments_list = []
+    full_text = []
+    for segment in segments:
+        segments_list.append({
+            "start": segment.start,
+            "end": segment.end,
+            "text": segment.text.strip(),
+        })
+        full_text.append(segment.text.strip())
+    
+    return {
+        "text": " ".join(full_text),
+        "segments": segments_list,
+        "language": info.language,
+        "language_probability": info.language_probability,
+        "duration": info.duration,
+    }
+
+
+async def transcribe(audio_path: str, language: str = None) -> dict:
+    """Async wrapper for transcription."""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(None, transcribe_sync, audio_path, language)
+
+
+async def stream_inference_with_history(
+    system_prompt: str,
+    conversation_history: list
+) -> AsyncGenerator[str, None]:
+    """Stream inference continuing from conversation history (for tool results)."""
+    turns = [{"role": "system", "content": system_prompt}]
+    
+    for msg in conversation_history:
+        role = msg.get("role")
+        content = msg.get("content")
+        
+        if role == "user":
+            turns.append({"role": "user", "content": content or ""})
+        elif role == "assistant":
+            if msg.get("tool_calls"):
+                tool_call = msg["tool_calls"][0]["function"]
+                turns.append({
+                    "role": "assistant",
+                    "content": json.dumps({"tool_call": tool_call})
+                })
+            elif content:
+                turns.append({"role": "assistant", "content": content})
+        elif role == "tool":
+            tool_name = msg.get("name", "tool")
+            result = msg.get("content", "")
+            turns.append({
+                "role": "user",
+                "content": f"[Tool Result from {tool_name}]: {result}"
+            })
+    
+    prompt = tokenizer.apply_chat_template(
+        turns,
+        tokenize=False,
+        add_generation_prompt=True
+    )
+    
+    loop = asyncio.get_event_loop()
+    
+    def generate_sync():
+        outputs = llm.generate(
+            [prompt],
+            default_sampling_params,
+            use_tqdm=False,
+        )
+        return outputs[0].outputs[0].text if outputs else ""
+    
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        generated_text = await loop.run_in_executor(executor, generate_sync)
+    
+    clean_text = clean_response(generated_text)
+    if clean_text:
+        yield clean_text
+
+
+async def stream_inference_with_audio(
+    audio_b64: str, 
+    system_prompt: str
+) -> AsyncGenerator[str, None]:
+    """Stream inference from audio input using vLLM multimodal."""
+    audio_bytes = base64.b64decode(audio_b64)
+    audio_buffer = io.BytesIO(audio_bytes)
+    
+    audio_array, sr = librosa.load(audio_buffer, sr=16000)
+    
+    print(f"Audio loaded: shape={audio_array.shape}, duration={len(audio_array)/sr:.2f}s")
+    
+    if audio_array.dtype != np.float32:
+        audio_array = audio_array.astype(np.float32)
+    if np.abs(audio_array).max() > 1.0:
+        audio_array = audio_array / np.abs(audio_array).max()
+    
+    turns = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": "<|audio|>"}
+    ]
+    
+    prompt = tokenizer.apply_chat_template(
+        turns,
+        tokenize=False,
+        add_generation_prompt=True
+    )
+    
+    inputs = {
+        "prompt": prompt,
+        "multi_modal_data": {"audio": [(audio_array, sr)]}
+    }
+    
+    loop = asyncio.get_event_loop()
+    
+    def generate_sync():
+        outputs = llm.generate(
+            [inputs],
+            default_sampling_params,
+            use_tqdm=False,
+        )
+        return outputs[0].outputs[0].text if outputs else ""
+    
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        generated_text = await loop.run_in_executor(executor, generate_sync)
+    
+    print(f"Generation complete: '{generated_text[:100]}...'")
+    
+    clean_text = clean_response(generated_text)
+    if clean_text:
+        yield clean_text
+
+
+async def stream_inference_with_audio_and_history(
+    audio_b64: str, 
+    system_prompt: str,
+    conversation_history: list
+) -> AsyncGenerator[str, None]:
+    """Stream inference with conversation history AND new audio."""
+    audio_bytes = base64.b64decode(audio_b64)
+    audio_buffer = io.BytesIO(audio_bytes)
+    
+    audio_array, sr = librosa.load(audio_buffer, sr=16000)
+    
+    print(f"Audio loaded (with history): shape={audio_array.shape}, duration={len(audio_array)/sr:.2f}s")
+    print(f"Conversation history: {len(conversation_history)} turns")
+    
+    if audio_array.dtype != np.float32:
+        audio_array = audio_array.astype(np.float32)
+    if np.abs(audio_array).max() > 1.0:
+        audio_array = audio_array / np.abs(audio_array).max()
+    
+    turns = [{"role": "system", "content": system_prompt}]
+    
+    for msg in conversation_history:
+        role = msg.get("role")
+        content = msg.get("content")
+        
+        if msg.get("audio_b64"):
+            continue
+        
+        if role == "user" and content and content != "<|audio|>":
+            turns.append({"role": "user", "content": content})
+        elif role == "assistant":
+            if msg.get("tool_calls"):
+                tool_call = msg["tool_calls"][0]["function"]
+                turns.append({
+                    "role": "assistant",
+                    "content": json.dumps({"tool_call": tool_call})
+                })
+            elif content:
+                turns.append({"role": "assistant", "content": content})
+        elif role == "tool":
+            tool_name = msg.get("name", "tool")
+            result = msg.get("content", "")
+            turns.append({
+                "role": "user",
+                "content": f"[Tool Result from {tool_name}]: {result}"
+            })
+    
+    turns.append({"role": "user", "content": "<|audio|>"})
+    
+    prompt = tokenizer.apply_chat_template(
+        turns,
+        tokenize=False,
+        add_generation_prompt=True
+    )
+    
+    inputs = {
+        "prompt": prompt,
+        "multi_modal_data": {"audio": [(audio_array, sr)]}
+    }
+    
+    loop = asyncio.get_event_loop()
+    
+    def generate_sync():
+        outputs = llm.generate(
+            [inputs],
+            default_sampling_params,
+            use_tqdm=False,
+        )
+        return outputs[0].outputs[0].text if outputs else ""
+    
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        generated_text = await loop.run_in_executor(executor, generate_sync)
+    
+    print(f"Generation with history complete: '{generated_text[:100]}...'")
+    
+    clean_text = clean_response(generated_text)
+    if clean_text:
+        yield clean_text
+
+
+# FastAPI app
+app = FastAPI(title="Hausa Voice Realtime API")
+
+
+@app.on_event("startup")
+async def startup_event():
+    """Initialize models on startup."""
+    init_models()
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "model": MODEL_NAME}
+
+
+@app.get("/v1/models")
+async def list_models():
+    return {
+        "object": "list",
+        "data": [{"id": MODEL_NAME, "object": "model"}]
+    }
+
+
+@app.websocket("/v1/realtime")
+async def realtime_endpoint(websocket: WebSocket):
+    """
+    WebSocket endpoint for real-time audio inference with tool calling support.
+    
+    Protocol:
+    1. Client connects
+    2. Client sends JSON messages:
+       - {"type": "config", "sample_rate": 16000, "system_prompt": "...", "tools": [...]}
+       - {"type": "audio", "data": "<base64 audio>", "format": "wav|pcm"}
+       - {"type": "tool_result", "tool_call_id": "...", "result": "..."}
+       - {"type": "process"} - signals end of audio stream
+    3. Server streams back:
+       - {"type": "transcript", "text": "...", "is_final": true}
+       - {"type": "response", "text": "...", "is_final": false}
+       - {"type": "tool_call", "id": "...", "function": {"name": "...", "arguments": {...}}}
+       - {"type": "error", "message": "..."}
+    """
+    await websocket.accept()
+    
+    audio_buffer = []
+    sample_rate = 16000
+    channels = 1
+    transcription_language = None
+    tools = []
+    pending_tool_calls = {}
+    conversation_history = []
+    
+    default_prompt = """You are a helpful voice assistant.
+Respond naturally to what the user says.
+If you cannot understand the audio, ask the user to repeat themselves."""
+    
+    system_prompt = BASE_SYSTEM_INSTRUCTIONS + default_prompt
+    
+    current_stage = {
+        "id": 0,
+        "system_prompt": system_prompt,
+        "tools": [],
+        "voice": None,
+        "language": None,
+    }
+    
+    def apply_new_stage(stage_config):
+        """Apply a new stage configuration."""
+        nonlocal system_prompt, tools, transcription_language, current_stage
+        
+        current_stage["id"] += 1
+        print(f"Transitioning to stage {current_stage['id']}")
+        
+        if "systemPrompt" in stage_config:
+            agent_prompt = stage_config["systemPrompt"]
+            system_prompt = BASE_SYSTEM_INSTRUCTIONS + agent_prompt + build_tool_prompt(tools)
+            current_stage["system_prompt"] = system_prompt
+            current_stage["agent_prompt"] = agent_prompt
+            print(f"Stage {current_stage['id']}: Updated system prompt")
+        
+        if "selectedTools" in stage_config or "tools" in stage_config:
+            new_tools = stage_config.get("selectedTools", stage_config.get("tools", []))
+            tools = new_tools
+            agent_prompt = current_stage.get("agent_prompt", default_prompt)
+            system_prompt = BASE_SYSTEM_INSTRUCTIONS + agent_prompt + build_tool_prompt(tools)
+            current_stage["tools"] = tools
+            print(f"Stage {current_stage['id']}: Updated tools ({len(tools)} tools)")
+        
+        if "languageHint" in stage_config:
+            transcription_language = stage_config["languageHint"]
+            current_stage["language"] = transcription_language
+            print(f"Stage {current_stage['id']}: Updated language to {transcription_language}")
+        
+        if "voice" in stage_config:
+            current_stage["voice"] = stage_config["voice"]
+            print(f"Stage {current_stage['id']}: Voice changed to {stage_config['voice']}")
+        
+        if "initialMessages" in stage_config:
+            conversation_history.clear()
+            for msg in stage_config["initialMessages"]:
+                conversation_history.append({
+                    "role": msg.get("role", "user").lower().replace("message_role_", ""),
+                    "content": msg.get("text", "")
+                })
+            print(f"Stage {current_stage['id']}: Reset history with {len(stage_config['initialMessages'])} messages")
+        
+        return current_stage
+    
+    try:
+        while True:
+            raw_message = await websocket.receive_text()
+            message = json.loads(raw_message)
+            msg_type = message.get("type")
+            
+            if msg_type == "config":
+                sample_rate = message.get("sample_rate", 16000)
+                channels = message.get("channels", 1)
+                agent_prompt = message.get("system_prompt", default_prompt)
+                transcription_language = message.get("language")
+                tools = message.get("tools", [])
+                
+                current_stage["agent_prompt"] = agent_prompt
+                system_prompt = BASE_SYSTEM_INSTRUCTIONS + agent_prompt + build_tool_prompt(tools)
+                
+                print(f"Config received: {len(tools)} tools, language={transcription_language}")
+                if tools:
+                    print(f"Tools registered: {[t.get('name') for t in tools]}")
+                
+                await websocket.send_json({
+                    "type": "config_ack",
+                    "tools_registered": len(tools)
+                })
+            
+            elif msg_type == "tool_result":
+                tool_call_id = message.get("tool_call_id")
+                result = message.get("result", "")
+                response_type = message.get("response_type", "")
+                stage_config = message.get("stage_config")
+                
+                if response_type == "new-stage" and stage_config:
+                    print(f"Stage change triggered by tool result")
+                    new_stage = apply_new_stage(stage_config)
+                    
+                    await websocket.send_json({
+                        "type": "stage_changed",
+                        "stage_id": new_stage["id"],
+                        "voice": new_stage.get("voice"),
+                        "tools_count": len(tools),
+                    })
+                    
+                    tool_result_text = stage_config.get("toolResultText", result or "OK")
+                    
+                    if tool_call_id in pending_tool_calls:
+                        tool_name = pending_tool_calls[tool_call_id]
+                        conversation_history.append({
+                            "role": "tool",
+                            "name": tool_name,
+                            "content": tool_result_text
+                        })
+                        del pending_tool_calls[tool_call_id]
+                    
+                    await websocket.send_json({"type": "processing", "status": "new_stage"})
+                    
+                    async for chunk in stream_inference_with_history(system_prompt, conversation_history):
+                        tool_call = parse_tool_call(chunk)
+                        if tool_call:
+                            is_valid, error = validate_tool_call(tool_call, tools)
+                            if is_valid:
+                                call_id = str(uuid.uuid4())
+                                pending_tool_calls[call_id] = tool_call.get("name")
+                                await websocket.send_json({
+                                    "type": "tool_call",
+                                    "id": call_id,
+                                    "function": {
+                                        "name": tool_call.get("name"),
+                                        "arguments": tool_call.get("arguments", {})
+                                    }
+                                })
+                                break
+                        await websocket.send_json({
+                            "type": "response",
+                            "text": chunk,
+                            "is_final": False
+                        })
+                    
+                    if not pending_tool_calls:
+                        await websocket.send_json({
+                            "type": "response",
+                            "text": "",
+                            "is_final": True
+                        })
+                else:
+                    # Normal tool result (no stage change)
+                    if tool_call_id in pending_tool_calls:
+                        tool_name = pending_tool_calls[tool_call_id]
+                        conversation_history.append({
+                            "role": "tool",
+                            "name": tool_name,
+                            "content": result
+                        })
+                        del pending_tool_calls[tool_call_id]
+                    
+                    async for chunk in stream_inference_with_history(system_prompt, conversation_history):
+                        tool_call = parse_tool_call(chunk)
+                        if tool_call:
+                            is_valid, error = validate_tool_call(tool_call, tools)
+                            if is_valid:
+                                call_id = str(uuid.uuid4())
+                                pending_tool_calls[call_id] = tool_call.get("name")
+                                await websocket.send_json({
+                                    "type": "tool_call",
+                                    "id": call_id,
+                                    "function": {
+                                        "name": tool_call.get("name"),
+                                        "arguments": tool_call.get("arguments", {})
+                                    }
+                                })
+                                break
+                        await websocket.send_json({
+                            "type": "response",
+                            "text": chunk,
+                            "is_final": False
+                        })
+                    
+                    if not pending_tool_calls:
+                        await websocket.send_json({
+                            "type": "response",
+                            "text": "",
+                            "is_final": True
+                        })
+            
+            elif msg_type == "audio":
+                audio_data = message.get("data", "")
+                audio_format = message.get("format", "wav")
+                
+                if audio_format == "pcm":
+                    audio_bytes = base64.b64decode(audio_data)
+                    audio_array = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+                    audio_buffer.append(audio_array)
+                else:
+                    audio_buffer.append(audio_data)
+            
+            elif msg_type == "process":
+                if not audio_buffer:
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "No audio received"
+                    })
+                    continue
+                
+                await websocket.send_json({"type": "processing", "status": "started"})
+                
+                # Combine audio buffer
+                if isinstance(audio_buffer[0], str):
+                    audio_b64 = audio_buffer[0]
+                else:
+                    combined = np.concatenate(audio_buffer)
+                    wav_buffer = io.BytesIO()
+                    sf.write(wav_buffer, combined, sample_rate, format='WAV')
+                    wav_buffer.seek(0)
+                    audio_b64 = base64.b64encode(wav_buffer.read()).decode()
+                
+                # Transcribe in parallel
+                try:
+                    audio_bytes = base64.b64decode(audio_b64)
+                    import tempfile
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+                        f.write(audio_bytes)
+                        temp_path = f.name
+                    
+                    transcription = await transcribe(temp_path, transcription_language)
+                    
+                    import os
+                    os.unlink(temp_path)
+                    
+                    await websocket.send_json({
+                        "type": "transcript",
+                        "text": transcription["text"],
+                        "is_final": True,
+                        "language": transcription.get("language"),
+                    })
+                    
+                    conversation_history.append({
+                        "role": "user",
+                        "content": transcription["text"],
+                        "audio_b64": audio_b64
+                    })
+                except Exception as e:
+                    print(f"Transcription error: {e}")
+                
+                # Generate response
+                try:
+                    response_text = ""
+                    
+                    if len(conversation_history) > 1:
+                        async for chunk in stream_inference_with_audio_and_history(
+                            audio_b64, system_prompt, conversation_history
+                        ):
+                            tool_call = parse_tool_call(chunk)
+                            if tool_call:
+                                is_valid, error = validate_tool_call(tool_call, tools)
+                                if is_valid:
+                                    call_id = str(uuid.uuid4())
+                                    pending_tool_calls[call_id] = tool_call.get("name")
+                                    conversation_history.append({
+                                        "role": "assistant",
+                                        "tool_calls": [{
+                                            "id": call_id,
+                                            "function": {
+                                                "name": tool_call.get("name"),
+                                                "arguments": tool_call.get("arguments", {})
+                                            }
+                                        }]
+                                    })
+                                    await websocket.send_json({
+                                        "type": "tool_call",
+                                        "id": call_id,
+                                        "function": {
+                                            "name": tool_call.get("name"),
+                                            "arguments": tool_call.get("arguments", {})
+                                        }
+                                    })
+                                    break
+                            response_text += chunk
+                            await websocket.send_json({
+                                "type": "response",
+                                "text": chunk,
+                                "is_final": False
+                            })
+                    else:
+                        async for chunk in stream_inference_with_audio(audio_b64, system_prompt):
+                            tool_call = parse_tool_call(chunk)
+                            if tool_call:
+                                is_valid, error = validate_tool_call(tool_call, tools)
+                                if is_valid:
+                                    call_id = str(uuid.uuid4())
+                                    pending_tool_calls[call_id] = tool_call.get("name")
+                                    conversation_history.append({
+                                        "role": "assistant",
+                                        "tool_calls": [{
+                                            "id": call_id,
+                                            "function": {
+                                                "name": tool_call.get("name"),
+                                                "arguments": tool_call.get("arguments", {})
+                                            }
+                                        }]
+                                    })
+                                    await websocket.send_json({
+                                        "type": "tool_call",
+                                        "id": call_id,
+                                        "function": {
+                                            "name": tool_call.get("name"),
+                                            "arguments": tool_call.get("arguments", {})
+                                        }
+                                    })
+                                    break
+                            response_text += chunk
+                            await websocket.send_json({
+                                "type": "response",
+                                "text": chunk,
+                                "is_final": False
+                            })
+                    
+                    if not pending_tool_calls and response_text:
+                        conversation_history.append({
+                            "role": "assistant",
+                            "content": response_text
+                        })
+                        await websocket.send_json({
+                            "type": "response",
+                            "text": "",
+                            "is_final": True
+                        })
+                    
+                except Exception as e:
+                    print(f"Inference error: {e}")
+                    import traceback
+                    traceback.print_exc()
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": str(e)
+                    })
+                
+                audio_buffer.clear()
+            
+            elif msg_type == "stage_change":
+                stage_config = message.get("stage_config", {})
+                new_stage = apply_new_stage(stage_config)
+                
+                await websocket.send_json({
+                    "type": "stage_changed",
+                    "stage_id": new_stage["id"],
+                    "voice": new_stage.get("voice"),
+                    "tools_count": len(tools),
+                })
+    
+    except WebSocketDisconnect:
+        print("WebSocket disconnected")
+    except Exception as e:
+        print(f"WebSocket error: {e}")
+        import traceback
+        traceback.print_exc()
+        try:
+            await websocket.send_json({"type": "error", "message": str(e)})
+        except:
+            pass
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Hausa Ultravox LLM Server")
+    parser.add_argument("--host", default="0.0.0.0", help="Host to bind to")
+    parser.add_argument("--port", type=int, default=8000, help="Port to bind to")
+    args = parser.parse_args()
+    
+    print(f"Starting Hausa Ultravox LLM Server on {args.host}:{args.port}")
+    uvicorn.run(app, host=args.host, port=args.port)

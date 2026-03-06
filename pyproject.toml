@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hausa-llm-server"
+version = "0.1.0"
+description = "Hausa Ultravox LLM Server - Standalone WebSocket server for Vast.ai with vLLM and Whisper"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = []
+keywords = ["hausa", "llm", "vllm", "whisper", "fastapi", "websocket"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+    "fastapi>=0.135.1",
+    "uvicorn[standard]>=0.41.0",
+    "numpy>=2.2.6",
+    "librosa>=0.11.0",
+    "soundfile>=0.13.1",
+    "vllm>=0.16.0",
+    "transformers>=4.57.6",
+    "faster-whisper>=1.2.1",
+    "python-multipart>=0.0.22",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+    "pytest-asyncio>=0.21.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["*"]
+
+[tool.setuptools.py-modules]
+hausa_llm_server = "hausa_llm_server"

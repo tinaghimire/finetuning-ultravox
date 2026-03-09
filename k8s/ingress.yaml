@@ -1,0 +1,29 @@
+# Ingress for Ultravox LLM (WebSocket + HTTP)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ultravox-llm-ingress
+  namespace: production
+  labels:
+    app: ultravox-llm
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "60"
+    nginx.ingress.kubernetes.io/websocket-services: "ultravox-llm"
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+    nginx.ingress.kubernetes.io/upstream-hash-by: "$request_uri"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: ultravox-llm.mtn.ng
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ultravox-llm
+                port:
+                  number: 80

@@ -1,93 +1,169 @@
-# ultravox-hosting
+# Ultravox-host: Hausa LLM Server
 
+Standalone WebSocket server for real-time voice interaction: **vLLM** (Hausa Ultravox model, 2 GPUs) + **Whisper** (transcription on CPU). Designed to run on GPU nodes (e.g. AKS with `appusrpool`) and to be deployed via the same pattern as the repo’s [DEPLOYMENT_GUIDE.md](../DEPLOYMENT_GUIDE.md).
 
+---
 
-## Getting started
+## What it does
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+- **HTTP**: `GET /health`, `GET /v1/models`
+- **WebSocket** `ws://host:8000/v1/realtime`: send audio (base64), get transcript + LLM response; supports tool calls, stage changes, and config (system prompt, tools, language).
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+Models (Hugging Face) are loaded at startup and cached under `/app/model_cache` (in Kubernetes this is a PVC).
 
-## Add your files
+---
 
-* [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+## Project layout
 
+| Path | Purpose |
+|------|--------|
+| **`hausa_llm_server.py`** | FastAPI app: health, `/v1/models`, WebSocket `/v1/realtime`. Loads vLLM (2 GPUs, tensor parallel) and Whisper. |
+| **`pyproject.toml`** | Python project and dependencies (torch, vllm, faster-whisper, fastapi, etc.). |
+| **`uv.lock`** | Lockfile for reproducible installs; do not edit by hand. Regenerate with `uv lock`. |
+| **`Dockerfile`** | Image: CUDA 12.4 base, uv, Python 3.12, `uv sync --frozen --no-dev`, run `hausa_llm_server.py` on port 8000. |
+| **`.dockerignore`** | Excludes git, cache, k8s, scripts, etc. from the build context. |
+| **`build.sh`** | Builds the Docker image and saves it as `ultravox-llm-image.tar.gz` (for transfer to jump server). |
+| **`package-for-transfer.sh`** | Packs `k8s/`, `load-and-push.sh`, and `deploy.sh` into `ultravox-llm-deploy-package.tar.gz`. |
+| **`load-and-push.sh`** | **Run on jump server:** loads `ultravox-llm-image.tar.gz` and pushes the image to ACR. |
+| **`deploy.sh`** | **Run on jump server:** applies Kubernetes manifests; supports `--setup-cluster` and `--delete`. |
+| **`k8s/`** | Kubernetes manifests for deployment (see below). |
+
+### Kubernetes manifests (`k8s/`)
+
+| File | Purpose |
+|------|--------|
+| **`namespace.yaml`** | Uses the `production` namespace. |
+| **`configmap.yaml`** | Env vars: `HOST`, `PORT`, `MODEL_NAME`, `N_GPU`, `WHISPER_MODEL`, `HF_HOME`, `TRANSFORMERS_CACHE`. |
+| **`pvc.yaml`** | 80Gi PVC `ultravox-llm-model-cache` for model cache (e.g. Azure Premium SSD). |
+| **`deployment.yaml`** | One replica, 2 GPUs, node pool `appusrpool`, probes, volume mount for model cache. |
+| **`service.yaml`** | ClusterIP service, port 80 → 8000. |
+| **`ingress.yaml`** | NGINX Ingress; host and TLS are configurable (default host example: `ultravox-llm.mtn.ng`). |
+| **`hpa.yaml`** | HPA with min/max replicas 1 (one 2-GPU pod). |
+| **`nvidia-device-plugin.yaml`** | NVIDIA device plugin (used by `deploy.sh --setup-cluster`). |
+| **`kustomization.yaml`** | Kustomize resource list and common labels (optional: `kubectl apply -k k8s/`). |
+
+---
+
+## Prerequisites
+
+- **Local:** Docker, Azure CLI (`az`) logged in, enough disk for the image tarball (~several GB).
+- **Jump server:** `kubectl` configured for the AKS cluster, `az` (and optionally Docker) for ACR.
+- **Cluster:** GPU node pool (e.g. `appusrpool`) with enough capacity for 2 GPUs per pod; see [DEPLOYMENT_GUIDE.md](../DEPLOYMENT_GUIDE.md) for ACR, Bastion, and cluster details.
+
+---
+
+## Run locally (optional)
+
+```bash
+cd Ultravox-host
+uv sync --no-dev
+uv run python hausa_llm_server.py --host 0.0.0.0 --port 8000
 ```
-cd existing_repo
-git remote add origin https://repo.ekbana.info/projan.shakya/ultravox-hosting.git
-git branch -M main
-git push -uf origin main
+
+Requires 2 GPUs and enough VRAM for the vLLM model; Whisper runs on CPU.
+
+---
+
+## How to deploy
+
+Deployment is in three stages: **build and package on your machine**, **transfer to the jump server**, then **load image, push to ACR, and deploy** on the jump server. The flow matches the repo’s [DEPLOYMENT_GUIDE.md](../DEPLOYMENT_GUIDE.md).
+
+### 1. Build and package (local)
+
+From the repo root or from `Ultravox-host/`:
+
+```bash
+cd Ultravox-host
+
+# Build Docker image and save as tarball
+./build.sh critavbprdne22
+
+# Package k8s manifests and scripts for the jump server
+./package-for-transfer.sh
 ```
 
-## Integrate with your tools
+You should see:
 
-* [Set up project integrations](https://repo.ekbana.info/projan.shakya/ultravox-hosting/-/settings/integrations)
+- `ultravox-llm-image.tar.gz` (Docker image)
+- `ultravox-llm-deploy-package.tar.gz` (k8s + scripts)
 
-## Collaborate with your team
+### 2. Transfer to jump server
 
-* [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+Open a Bastion tunnel (Terminal 1), then copy the two tarballs (Terminal 2).
 
-## Test and Deploy
+**Terminal 1 – Bastion tunnel:**
 
-Use the built-in continuous integration in GitLab.
+```bash
+az network bastion tunnel \
+  --name bas-ng-bas-prd-ne2-1 \
+  --resource-group rg-ng-con-prd-ne2-1 \
+  --target-resource-id /subscriptions/e6e24fc1-94b7-4964-97f7-8085654bb468/resourceGroups/rg-it-avb-prd-ne2-2/providers/Microsoft.Compute/virtualMachines/vmavbbasprdne22 \
+  --resource-port 22 \
+  --port 2222
+```
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+**Terminal 2 – SCP:**
 
-***
+```bash
+cd Ultravox-host
+scp -P 2222 ultravox-llm-image.tar.gz ultravox-llm-deploy-package.tar.gz vmavbbasprdne22@127.0.0.1:~/
+```
 
-# Editing this README
+### 3. On the jump server: load image, push, deploy
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+SSH to the jump server (e.g. via `az network bastion ssh` as in the deployment guide), then:
 
-## Suggestions for a good README
+```bash
+# Unpack deploy package
+tar -xzvf ultravox-llm-deploy-package.tar.gz
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+# Push image to ACR (set ACR password if needed)
+export ACR_PASSWORD="<your-acr-password>"
+./load-and-push.sh critavbprdne22
 
-## Name
-Choose a self-explaining name for your project.
+# Deploy to Kubernetes
+./deploy.sh
+```
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+**First-time on a cluster** (NVIDIA device plugin + NGINX Ingress not yet installed):
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+```bash
+./deploy.sh --setup-cluster
+```
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+**Remove the deployment:**
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+```bash
+./deploy.sh --delete
+```
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+---
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+## After deployment
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+- **Pods:**  
+  `kubectl get pods -n production -l app=ultravox-llm -w`
+- **Logs:**  
+  `kubectl logs -n production -l app=ultravox-llm -f`
+- **Ingress / external URL:**  
+  `kubectl get ingress -n production`
+- **Health (via port-forward):**  
+  `kubectl port-forward -n production svc/ultravox-llm 8000:80`  
+  then `curl http://localhost:8000/health`
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+First startup can be slow while models are downloaded and cached on the PVC.
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+---
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+## Configuration
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+- **Env / model:** Edit `k8s/configmap.yaml` (e.g. `MODEL_NAME`, `N_GPU`, `WHISPER_MODEL`). Re-apply with `kubectl apply -f k8s/configmap.yaml` and restart the deployment if needed.
+- **Ingress host / TLS:** Edit `k8s/ingress.yaml` (host, TLS block). Re-apply with `kubectl apply -f k8s/ingress.yaml`.
+- **Image / ACR:** If you use a different ACR or image name, update the image in `k8s/deployment.yaml` and the ACR name in `build.sh` and `load-and-push.sh`.
 
-## License
-For open source projects, say how it is licensed.
+---
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+## Reference
+
+- Repo-wide deployment flow and cluster details: [DEPLOYMENT_GUIDE.md](../DEPLOYMENT_GUIDE.md).
+- Dependencies and versions: `pyproject.toml` and `uv.lock` (reproducible installs with `uv sync`).

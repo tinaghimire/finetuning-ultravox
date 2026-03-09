@@ -1,0 +1,15 @@
+# PersistentVolumeClaim for Ultravox LLM model cache (vLLM + Whisper models)
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ultravox-llm-model-cache
+  namespace: production
+  labels:
+    app: ultravox-llm
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: managed-csi-premium
+  resources:
+    requests:
+      storage: 80Gi

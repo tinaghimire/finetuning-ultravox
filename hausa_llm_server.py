@@ -21,6 +21,7 @@ import asyncio
 import base64
 import json
 import argparse
+import os
 import re
 import uuid
 import io
@@ -34,10 +35,10 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 import uvicorn
 
-# Model configuration
-MODEL_NAME = "vaghawan/hausa-ultravox-stage2-last"
-N_GPU = 2
-WHISPER_MODEL = "large-v3"
+# Model configuration (overridable via environment)
+MODEL_NAME = os.environ.get("MODEL_NAME", "vaghawan/hausa-ultravox-stage2-last")
+N_GPU = int(os.environ.get("N_GPU", "2"))
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3")
 
 # Global model instances (initialized on startup)
 llm = None

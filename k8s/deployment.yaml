@@ -1,0 +1,98 @@
+# Ultravox LLM Deployment - 2 GPUs (vLLM tensor_parallel_size=2)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ultravox-llm
+  namespace: production
+  labels:
+    app: ultravox-llm
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ultravox-llm
+  template:
+    metadata:
+      labels:
+        app: ultravox-llm
+    spec:
+      nodeSelector:
+        agentpool: appusrpool
+        accelerator: nvidia
+
+      tolerations:
+        - key: "sku"
+          operator: "Equal"
+          value: "gpu"
+          effect: "NoSchedule"
+        - key: "nvidia.com/gpu"
+          operator: "Exists"
+          effect: "NoSchedule"
+
+      containers:
+        - name: ultravox-llm
+          image: critavbprdne22.azurecr.io/ultravox-llm:latest
+          imagePullPolicy: Always
+
+          ports:
+            - containerPort: 8000
+              name: http
+              protocol: TCP
+
+          envFrom:
+            - configMapRef:
+                name: ultravox-llm-config
+
+          resources:
+            requests:
+              memory: "48Gi"
+              cpu: "8"
+              nvidia.com/gpu: "2"
+            limits:
+              memory: "64Gi"
+              cpu: "16"
+              nvidia.com/gpu: "2"
+
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 15
+            failureThreshold: 60
+
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            runAsNonRoot: false
+
+          volumeMounts:
+            - name: model-cache
+              mountPath: /app/model_cache
+
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: ultravox-llm-model-cache
+
+      terminationGracePeriodSeconds: 120
+      dnsPolicy: ClusterFirst

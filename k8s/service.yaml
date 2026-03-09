@@ -1,0 +1,17 @@
+# Service for Ultravox LLM
+apiVersion: v1
+kind: Service
+metadata:
+  name: ultravox-llm
+  namespace: production
+  labels:
+    app: ultravox-llm
+spec:
+  type: ClusterIP
+  selector:
+    app: ultravox-llm
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8000
+      protocol: TCP

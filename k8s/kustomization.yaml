@@ -1,0 +1,20 @@
+# Kustomize for Ultravox LLM
+# Usage: kubectl apply -k k8s/
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: production
+
+resources:
+  - namespace.yaml
+  - pvc.yaml
+  - configmap.yaml
+  - deployment.yaml
+  - service.yaml
+  - ingress.yaml
+  - hpa.yaml
+
+commonLabels:
+  app.kubernetes.io/name: ultravox-llm
+  app.kubernetes.io/component: inference
+  app.kubernetes.io/managed-by: kustomize

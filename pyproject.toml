@@ -20,6 +20,7 @@ classifiers = [
 ]
 
 dependencies = [
+    "torch==2.9.1",
     "fastapi>=0.135.1",
     "uvicorn[standard]>=0.41.0",
     "numpy>=2.2.6",

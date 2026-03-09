@@ -1,0 +1,16 @@
+# ConfigMap for Ultravox LLM (Hausa vLLM + Whisper)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ultravox-llm-config
+  namespace: production
+  labels:
+    app: ultravox-llm
+data:
+  HOST: "0.0.0.0"
+  PORT: "8000"
+  MODEL_NAME: "vaghawan/hausa-ultravox-stage2-last"
+  N_GPU: "8"
+  WHISPER_MODEL: "large-v3"
+  HF_HOME: "/app/model_cache"
+  TRANSFORMERS_CACHE: "/app/model_cache"

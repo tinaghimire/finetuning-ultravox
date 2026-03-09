@@ -24,6 +24,7 @@ WORKDIR /app
 
 # Copy project and install with uv sync (creates .venv, uses uv.lock)
 COPY pyproject.toml uv.lock hausa_llm_server.py .
+ENV UV_PYTHON=3.12
 RUN uv sync --frozen --no-dev
 
 ENV PATH="/app/.venv/bin:$PATH"

@@ -31,7 +31,7 @@ spec:
 
       containers:
         - name: ultravox-llm
-          image: critavbprdne22.azurecr.io/ultravox-llm:latest
+          image: us-central1-docker.pkg.dev/voice-bot-487709/ultravox-llama/hausa-llm-server:latest
           imagePullPolicy: Always
 
           ports:

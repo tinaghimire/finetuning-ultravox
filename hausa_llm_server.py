@@ -37,8 +37,11 @@ import uvicorn
 
 # Model configuration (overridable via environment)
 MODEL_NAME = os.environ.get("MODEL_NAME", "vaghawan/hausa-ultravox-stage2-last")
-N_GPU = int(os.environ.get("N_GPU", "2"))
+N_GPU = int(os.environ.get("N_GPU", "4"))
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3")
+# Lower MAX_MODEL_LEN to reduce KV cache and fit on fewer GPUs (e.g. 512 for 2 GPUs when 8192 OOMs)
+MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", "8192"))
+GPU_MEMORY_UTILIZATION = float(os.environ.get("GPU_MEMORY_UTILIZATION", "0.90"))
 
 # Global model instances (initialized on startup)
 llm = None
@@ -67,9 +70,9 @@ def init_models():
         model=MODEL_NAME,
         trust_remote_code=True,
         tensor_parallel_size=N_GPU,
-        max_model_len=8192,
+        max_model_len=MAX_MODEL_LEN,
         max_num_seqs=8,
-        gpu_memory_utilization=0.90,
+        gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
         limit_mm_per_prompt={"audio": 1},
         dtype="bfloat16",
         enforce_eager=True,  # Prevent CUDA graph hangs with TP

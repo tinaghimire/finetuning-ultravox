@@ -10,7 +10,13 @@ data:
   HOST: "0.0.0.0"
   PORT: "8000"
   MODEL_NAME: "vaghawan/hausa-ultravox-stage2-last"
-  N_GPU: "8"
+  N_GPU: "4"
   WHISPER_MODEL: "large-v3"
   HF_HOME: "/app/model_cache"
   TRANSFORMERS_CACHE: "/app/model_cache"
+  HF_TOKEN: "REDACTED_HF_TOKEN"
+  HUGGING_FACE_HUB_TOKEN: "REDACTED_HF_TOKEN"
+  # KV cache: 8192 needs ~0.62 GiB; with 2 GPUs try 1024 (fall back to 512 if still OOM).
+  MAX_MODEL_LEN: "1024"
+  # Use more GPU memory for vLLM (default 0.90; 0.70 was too conservative and left almost no KV cache)
+  GPU_MEMORY_UTILIZATION: "0.90"

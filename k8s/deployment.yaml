@@ -1,4 +1,4 @@
-# Ultravox LLM Deployment - 2 GPUs (vLLM tensor_parallel_size=2)
+# Ultravox LLM Deployment - 4 GPUs (vLLM tensor_parallel_size=4)
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -43,21 +43,15 @@ spec:
             - configMapRef:
                 name: ultravox-llm-config
 
-          env:
-            - name: HF_HUB_DOWNLOAD_TIMEOUT
-              value: "300"
-            - name: HF_HUB_ENABLE_HF_TRANSFER
-              value: "1"
-
           resources:
             requests:
               memory: "48Gi"
               cpu: "8"
-              nvidia.com/gpu: "2"
+              nvidia.com/gpu: "4"
             limits:
               memory: "64Gi"
               cpu: "16"
-              nvidia.com/gpu: "2"
+              nvidia.com/gpu: "4"
 
           startupProbe:
             httpGet:

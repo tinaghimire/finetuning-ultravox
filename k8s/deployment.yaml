@@ -43,6 +43,12 @@ spec:
             - configMapRef:
                 name: ultravox-llm-config
 
+          env:
+            - name: HF_HUB_DOWNLOAD_TIMEOUT
+              value: "300"
+            - name: HF_HUB_ENABLE_HF_TRANSFER
+              value: "1"
+
           resources:
             requests:
               memory: "48Gi"

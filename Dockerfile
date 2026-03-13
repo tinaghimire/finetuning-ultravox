@@ -29,6 +29,9 @@ RUN uv sync --frozen --no-dev
 
 ENV PATH="/app/.venv/bin:$PATH"
 
+# Ensure hf_transfer is available for fast Hugging Face downloads
+RUN pip install --no-cache-dir hf_transfer
+
 # HuggingFace / model cache (mount PVC here in k8s)
 ENV HF_HOME=/app/model_cache
 ENV TRANSFORMERS_CACHE=/app/model_cache

@@ -36,7 +36,7 @@ from fastapi.responses import JSONResponse
 import uvicorn
 
 # Model configuration (overridable via environment)
-MODEL_NAME = os.environ.get("MODEL_NAME", "vaghawan/hausa-ultravox-stage2-last")
+MODEL_NAME = os.environ.get("MODEL_NAME", "fixie-ai/ultravox-v0_6-qwen-3-32b")
 N_GPU = int(os.environ.get("N_GPU", "4"))
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3")
 # Lower MAX_MODEL_LEN to reduce KV cache and fit on fewer GPUs (e.g. 512 for 2 GPUs when 8192 OOMs)

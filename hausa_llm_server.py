@@ -113,14 +113,29 @@ async def safe_send_json(websocket: WebSocket, data: dict) -> bool:
         return False
 
 
+def strip_thinking(text: str) -> str:
+    """
+    Remove <think>...</think> blocks from LLM output.
+    Qwen models may use chain-of-thought reasoning that shouldn't be sent to users.
+    """
+    # Remove complete think blocks
+    text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
+    # Remove incomplete opening think tag at end (streaming)
+    text = re.sub(r'<think>.*$', '', text, flags=re.DOTALL)
+    return text.strip()
+
+
 # Base system instructions
 BASE_SYSTEM_INSTRUCTIONS = """## VOICE INTERACTION GUIDELINES
+
+**IMPORTANT: Do NOT use <think> tags or internal reasoning. Respond directly and concisely.**
 
 **Response Style:**
 - Keep responses SHORT and conversational (1-3 sentences typically)
 - Speak naturally as if talking on the phone
 - NEVER use markdown, bullet points, numbered lists, or text formatting
 - Use natural speech patterns: contractions, filler words when appropriate
+- Respond IMMEDIATELY without internal deliberation or reasoning
 
 **Audio Handling:**
 - NEVER output annotations like (noise), (laughs), (laughter), (music), (cough), [inaudible], etc.
@@ -794,13 +809,16 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                         }
                                     })
                                     break
-                            response_text += chunk
-                            if not await safe_send_json(websocket, {
-                                "type": "response",
-                                "text": chunk,
-                                "is_final": False
-                            }):
-                                break  # Client disconnected
+                            # Strip thinking blocks before sending
+                            clean_chunk = strip_thinking(chunk)
+                            if clean_chunk:
+                                response_text += clean_chunk
+                                if not await safe_send_json(websocket, {
+                                    "type": "response",
+                                    "text": clean_chunk,
+                                    "is_final": False
+                                }):
+                                    break  # Client disconnected
                     else:
                         async for chunk in stream_inference_with_audio(audio_b64, system_prompt):
                             tool_call = parse_tool_call(chunk)
@@ -828,13 +846,16 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                         }
                                     })
                                     break
-                            response_text += chunk
-                            if not await safe_send_json(websocket, {
-                                "type": "response",
-                                "text": chunk,
-                                "is_final": False
-                            }):
-                                break  # Client disconnected
+                            # Strip thinking blocks before sending
+                            clean_chunk = strip_thinking(chunk)
+                            if clean_chunk:
+                                response_text += clean_chunk
+                                if not await safe_send_json(websocket, {
+                                    "type": "response",
+                                    "text": clean_chunk,
+                                    "is_final": False
+                                }):
+                                    break  # Client disconnected
                     
                     if not pending_tool_calls and response_text:
                         conversation_history.append({

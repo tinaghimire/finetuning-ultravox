@@ -12,6 +12,7 @@ Features:
 - System prompt support
 - Stage management for multi-turn conversations
 - Whisper transcription (parallel on CPU)
+- TRUE token-by-token streaming via AsyncLLMEngine
 
 Usage:
     python hausa_llm_server.py [--port 8000] [--host 0.0.0.0]
@@ -26,8 +27,6 @@ import re
 import uuid
 import io
 from typing import AsyncGenerator, Optional
-from concurrent.futures import ThreadPoolExecutor
-
 import numpy as np
 import librosa
 import soundfile as sf
@@ -45,18 +44,20 @@ MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", "8192"))
 GPU_MEMORY_UTILIZATION = float(os.environ.get("GPU_MEMORY_UTILIZATION", "0.90"))
 
 # Global model instances (initialized on startup)
-llm = None
+engine = None  # AsyncLLMEngine for streaming
 tokenizer = None
 whisper = None
 default_sampling_params = None
 
 
-def init_models():
-    """Initialize vLLM and Whisper models."""
-    global llm, tokenizer, whisper, default_sampling_params
+async def init_models():
+    """Initialize vLLM AsyncLLMEngine and Whisper models."""
+    global engine, tokenizer, whisper, default_sampling_params
     
     import time
-    from vllm import LLM, SamplingParams
+    from vllm import SamplingParams
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.engine.async_llm_engine import AsyncLLMEngine
     from transformers import AutoTokenizer
     from faster_whisper import WhisperModel
     
@@ -66,8 +67,9 @@ def init_models():
     tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, trust_remote_code=True)
     print(f"[{time.time()-start:.1f}s] Tokenizer loaded!")
     
-    print(f"[{time.time()-start:.1f}s] Initializing vLLM engine ({MODEL_NAME} on {N_GPU}x GPUs)...")
-    llm = LLM(
+    print(f"[{time.time()-start:.1f}s] Initializing AsyncLLMEngine ({MODEL_NAME} on {N_GPU}x GPUs)...")
+    
+    engine_args = AsyncEngineArgs(
         model=MODEL_NAME,
         trust_remote_code=True,
         tensor_parallel_size=N_GPU,
@@ -77,8 +79,10 @@ def init_models():
         limit_mm_per_prompt={"audio": 1},
         dtype="bfloat16",
         enforce_eager=True,  # Prevent CUDA graph hangs with TP
+        disable_log_requests=True,
     )
-    print(f"[{time.time()-start:.1f}s] vLLM engine loaded!")
+    engine = AsyncLLMEngine.from_engine_args(engine_args)
+    print(f"[{time.time()-start:.1f}s] AsyncLLMEngine loaded!")
     
     default_sampling_params = SamplingParams(
         temperature=0.7,
@@ -96,7 +100,7 @@ def init_models():
     )
     print(f"[{time.time()-start:.1f}s] Whisper loaded on CPU")
     
-    print(f"[{time.time()-start:.1f}s] ✓ Ready: {MODEL_NAME} on {N_GPU}x GPUs with vLLM")
+    print(f"[{time.time()-start:.1f}s] ✓ Ready: {MODEL_NAME} on {N_GPU}x GPUs with AsyncLLMEngine (streaming enabled)")
 
 
 async def safe_send_json(websocket: WebSocket, data: dict) -> bool:
@@ -300,6 +304,48 @@ async def transcribe(audio_path: str, language: str = None) -> dict:
     return await loop.run_in_executor(None, transcribe_sync, audio_path, language)
 
 
+async def transcribe_and_notify(
+    audio_b64: str,
+    language: str,
+    websocket: WebSocket,
+    conversation_history: list
+) -> None:
+    """
+    Background task: transcribe audio and send transcript to websocket.
+    This runs in parallel with LLM inference - transcription is for logging/DB only.
+    Ultravox processes audio directly without needing the transcript.
+    """
+    import tempfile
+    import os
+    
+    try:
+        audio_bytes = base64.b64decode(audio_b64)
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+            f.write(audio_bytes)
+            temp_path = f.name
+        
+        transcription = await transcribe(temp_path, language)
+        os.unlink(temp_path)
+        
+        # Send transcript to client (for UI display / DB logging)
+        await safe_send_json(websocket, {
+            "type": "transcript",
+            "text": transcription["text"],
+            "is_final": True,
+            "language": transcription.get("language"),
+        })
+        
+        # Update conversation history with transcript text (for context)
+        # Find the last user entry and update it
+        for msg in reversed(conversation_history):
+            if msg.get("role") == "user" and msg.get("audio_b64") == audio_b64:
+                msg["content"] = transcription["text"]
+                break
+                
+    except Exception as e:
+        print(f"Background transcription error: {e}")
+
+
 async def stream_inference_with_history(
     system_prompt: str,
     conversation_history: list
@@ -336,29 +382,27 @@ async def stream_inference_with_history(
         add_generation_prompt=True
     )
     
-    loop = asyncio.get_event_loop()
+    request_id = str(uuid.uuid4())
+    prev_text = ""
     
-    def generate_sync():
-        outputs = llm.generate(
-            [prompt],
-            default_sampling_params,
-            use_tqdm=False,
-        )
-        return outputs[0].outputs[0].text if outputs else ""
-    
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        generated_text = await loop.run_in_executor(executor, generate_sync)
-    
-    clean_text = clean_response(generated_text)
-    if clean_text:
-        yield clean_text
+    # Use AsyncLLMEngine for true token-by-token streaming
+    async for output in engine.generate(prompt, default_sampling_params, request_id):
+        if output.outputs:
+            current_text = output.outputs[0].text
+            # Yield only the new tokens (delta)
+            if len(current_text) > len(prev_text):
+                delta = current_text[len(prev_text):]
+                clean_delta = clean_response(delta)
+                if clean_delta:
+                    yield clean_delta
+                prev_text = current_text
 
 
 async def stream_inference_with_audio(
     audio_b64: str, 
     system_prompt: str
 ) -> AsyncGenerator[str, None]:
-    """Stream inference from audio input using vLLM multimodal."""
+    """Stream inference from audio input using vLLM multimodal with TRUE streaming."""
     audio_bytes = base64.b64decode(audio_b64)
     audio_buffer = io.BytesIO(audio_bytes)
     
@@ -382,29 +426,28 @@ async def stream_inference_with_audio(
         add_generation_prompt=True
     )
     
+    # For multimodal, use dict input with prompt and multi_modal_data
     inputs = {
         "prompt": prompt,
         "multi_modal_data": {"audio": [(audio_array, sr)]}
     }
     
-    loop = asyncio.get_event_loop()
+    request_id = str(uuid.uuid4())
+    prev_text = ""
     
-    def generate_sync():
-        outputs = llm.generate(
-            [inputs],
-            default_sampling_params,
-            use_tqdm=False,
-        )
-        return outputs[0].outputs[0].text if outputs else ""
+    # Use AsyncLLMEngine for true token-by-token streaming
+    async for output in engine.generate(inputs, default_sampling_params, request_id):
+        if output.outputs:
+            current_text = output.outputs[0].text
+            # Yield only the new tokens (delta)
+            if len(current_text) > len(prev_text):
+                delta = current_text[len(prev_text):]
+                clean_delta = clean_response(delta)
+                if clean_delta:
+                    yield clean_delta
+                prev_text = current_text
     
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        generated_text = await loop.run_in_executor(executor, generate_sync)
-    
-    print(f"Generation complete: '{generated_text[:100]}...'")
-    
-    clean_text = clean_response(generated_text)
-    if clean_text:
-        yield clean_text
+    print(f"Generation complete: '{prev_text[:100]}...'")
 
 
 async def stream_inference_with_audio_and_history(
@@ -412,7 +455,7 @@ async def stream_inference_with_audio_and_history(
     system_prompt: str,
     conversation_history: list
 ) -> AsyncGenerator[str, None]:
-    """Stream inference with conversation history AND new audio."""
+    """Stream inference with conversation history AND new audio with TRUE streaming."""
     audio_bytes = base64.b64decode(audio_b64)
     audio_buffer = io.BytesIO(audio_bytes)
     
@@ -462,29 +505,28 @@ async def stream_inference_with_audio_and_history(
         add_generation_prompt=True
     )
     
+    # For multimodal, use dict input with prompt and multi_modal_data
     inputs = {
         "prompt": prompt,
         "multi_modal_data": {"audio": [(audio_array, sr)]}
     }
     
-    loop = asyncio.get_event_loop()
+    request_id = str(uuid.uuid4())
+    prev_text = ""
     
-    def generate_sync():
-        outputs = llm.generate(
-            [inputs],
-            default_sampling_params,
-            use_tqdm=False,
-        )
-        return outputs[0].outputs[0].text if outputs else ""
+    # Use AsyncLLMEngine for true token-by-token streaming
+    async for output in engine.generate(inputs, default_sampling_params, request_id):
+        if output.outputs:
+            current_text = output.outputs[0].text
+            # Yield only the new tokens (delta)
+            if len(current_text) > len(prev_text):
+                delta = current_text[len(prev_text):]
+                clean_delta = clean_response(delta)
+                if clean_delta:
+                    yield clean_delta
+                prev_text = current_text
     
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        generated_text = await loop.run_in_executor(executor, generate_sync)
-    
-    print(f"Generation with history complete: '{generated_text[:100]}...'")
-    
-    clean_text = clean_response(generated_text)
-    if clean_text:
-        yield clean_text
+    print(f"Generation with history complete: '{prev_text[:100]}...'")
 
 
 # FastAPI app
@@ -494,7 +536,7 @@ app = FastAPI(title="Hausa Voice Realtime API")
 @app.on_event("startup")
 async def startup_event():
     """Initialize models on startup."""
-    init_models()
+    await init_models()
 
 
 @app.get("/health")
@@ -748,33 +790,18 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     wav_buffer.seek(0)
                     audio_b64 = base64.b64encode(wav_buffer.read()).decode()
                 
-                # Transcribe in parallel
-                try:
-                    audio_bytes = base64.b64decode(audio_b64)
-                    import tempfile
-                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-                        f.write(audio_bytes)
-                        temp_path = f.name
-                    
-                    transcription = await transcribe(temp_path, transcription_language)
-                    
-                    import os
-                    os.unlink(temp_path)
-                    
-                    await websocket.send_json({
-                        "type": "transcript",
-                        "text": transcription["text"],
-                        "is_final": True,
-                        "language": transcription.get("language"),
-                    })
-                    
-                    conversation_history.append({
-                        "role": "user",
-                        "content": transcription["text"],
-                        "audio_b64": audio_b64
-                    })
-                except Exception as e:
-                    print(f"Transcription error: {e}")
+                # Add user message placeholder immediately (will be updated with transcript later)
+                conversation_history.append({
+                    "role": "user",
+                    "content": "[audio input]",  # Placeholder until transcription completes
+                    "audio_b64": audio_b64
+                })
+                
+                # Fire-and-forget transcription (runs in parallel with LLM)
+                # Transcription is for logging/DB only - Ultravox processes audio directly
+                asyncio.create_task(transcribe_and_notify(
+                    audio_b64, transcription_language, websocket, conversation_history
+                ))
                 
                 # Generate response
                 try:

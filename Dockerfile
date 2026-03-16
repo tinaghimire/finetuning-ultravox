@@ -15,6 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     ffmpeg \
     libsndfile1 \
+    gcc \
+    g++ \
     && rm -rf /var/lib/apt/lists/*
 
 # Install uv from official image

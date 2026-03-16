@@ -33,6 +33,7 @@ import librosa
 import soundfile as sf
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
+from starlette.websockets import WebSocketState
 import uvicorn
 
 # Model configuration (overridable via environment)
@@ -96,6 +97,20 @@ def init_models():
     print(f"[{time.time()-start:.1f}s] Whisper loaded on CPU")
     
     print(f"[{time.time()-start:.1f}s] ✓ Ready: {MODEL_NAME} on {N_GPU}x GPUs with vLLM")
+
+
+async def safe_send_json(websocket: WebSocket, data: dict) -> bool:
+    """
+    Safely send JSON to WebSocket, checking connection state first.
+    Returns True if sent successfully, False if connection was closed.
+    """
+    if websocket.client_state != WebSocketState.CONNECTED:
+        return False
+    try:
+        await websocket.send_json(data)
+        return True
+    except Exception:
+        return False
 
 
 # Base system instructions
@@ -770,7 +785,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                             }
                                         }]
                                     })
-                                    await websocket.send_json({
+                                    await safe_send_json(websocket, {
                                         "type": "tool_call",
                                         "id": call_id,
                                         "function": {
@@ -780,11 +795,12 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                     })
                                     break
                             response_text += chunk
-                            await websocket.send_json({
+                            if not await safe_send_json(websocket, {
                                 "type": "response",
                                 "text": chunk,
                                 "is_final": False
-                            })
+                            }):
+                                break  # Client disconnected
                     else:
                         async for chunk in stream_inference_with_audio(audio_b64, system_prompt):
                             tool_call = parse_tool_call(chunk)
@@ -803,7 +819,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                             }
                                         }]
                                     })
-                                    await websocket.send_json({
+                                    await safe_send_json(websocket, {
                                         "type": "tool_call",
                                         "id": call_id,
                                         "function": {
@@ -813,18 +829,19 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                     })
                                     break
                             response_text += chunk
-                            await websocket.send_json({
+                            if not await safe_send_json(websocket, {
                                 "type": "response",
                                 "text": chunk,
                                 "is_final": False
-                            })
+                            }):
+                                break  # Client disconnected
                     
                     if not pending_tool_calls and response_text:
                         conversation_history.append({
                             "role": "assistant",
                             "content": response_text
                         })
-                        await websocket.send_json({
+                        await safe_send_json(websocket, {
                             "type": "response",
                             "text": "",
                             "is_final": True
@@ -834,10 +851,15 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     print(f"Inference error: {e}")
                     import traceback
                     traceback.print_exc()
-                    await websocket.send_json({
-                        "type": "error",
-                        "message": str(e)
-                    })
+                    # Only send error if WebSocket is still connected
+                    if websocket.client_state == WebSocketState.CONNECTED:
+                        try:
+                            await websocket.send_json({
+                                "type": "error",
+                                "message": str(e)
+                            })
+                        except Exception:
+                            pass  # WebSocket already closed
                 
                 audio_buffer.clear()
             

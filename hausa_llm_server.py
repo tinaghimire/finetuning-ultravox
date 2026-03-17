@@ -204,39 +204,59 @@ IMPORTANT RULES:
 
 
 def parse_tool_call(text):
-    """Parse tool call from LLM response."""
-    # Strategy 1: <tool>...</tool> format
-    tool_tag_pattern = r'<tool>\s*(\{.*?\})\s*</tool>'
+    """
+    Parse tool call from LLM response.
+    
+    Handles multiple formats the LLM might output:
+    1. <tool>{"name": "...", "args": {...}}</tool>
+    2. {"tool_call": {"name": "...", ...}}
+    3. Raw JSON with name + args/arguments
+    """
+    # Strategy 1: <tool>...</tool> format with GREEDY match for nested JSON
+    # Use greedy .* to capture entire JSON including nested braces
+    tool_tag_pattern = r'<tool>\s*(\{.*\})\s*</tool>'
     match = re.search(tool_tag_pattern, text, re.DOTALL)
     if match:
         try:
             parsed = json.loads(match.group(1))
-            return {
-                "name": parsed.get("name"),
-                "arguments": parsed.get("args", parsed.get("arguments", {}))
-            }
-        except json.JSONDecodeError:
-            pass
+            tool_name = parsed.get("name")
+            tool_args = parsed.get("args") or parsed.get("arguments") or parsed.get("parameters") or {}
+            if tool_name:
+                print(f"[tool_parse] Strategy 1 success: {tool_name} with args {tool_args}")
+                return {
+                    "name": tool_name,
+                    "arguments": tool_args if isinstance(tool_args, dict) else {}
+                }
+        except json.JSONDecodeError as e:
+            print(f"[tool_parse] Strategy 1 JSON decode failed: {e}, text: {match.group(1)[:100]}")
     
     # Strategy 2: {"tool_call": ...} format (fallback)
-    old_pattern = r'\{[\s]*"tool_call"[\s]*:[\s]*(\{[^}]+\})[\s]*\}'
+    old_pattern = r'\{"tool_call"\s*:\s*(\{[^{}]*(?:\{[^{}]*\}[^{}]*)?\})\}'
     match = re.search(old_pattern, text, re.DOTALL)
     if match:
         try:
             inner = json.loads(match.group(1))
-            return inner
-        except json.JSONDecodeError:
-            pass
+            if inner.get("name"):
+                print(f"[tool_parse] Strategy 2 success: {inner.get('name')}")
+                return {
+                    "name": inner.get("name"),
+                    "arguments": inner.get("args") or inner.get("arguments") or {}
+                }
+        except json.JSONDecodeError as e:
+            print(f"[tool_parse] Strategy 2 JSON decode failed: {e}")
     
-    # Strategy 3: Any JSON with "name" and "args"/"arguments"
-    json_pattern = r'\{[^{}]*"name"[^{}]*\}'
-    for match in re.finditer(json_pattern, text):
+    # Strategy 3: Look for any complete JSON object with "name" field
+    # Find all potential JSON objects
+    json_candidates = re.findall(r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)?\}', text)
+    for candidate in json_candidates:
         try:
-            parsed = json.loads(match.group())
-            if "name" in parsed and ("args" in parsed or "arguments" in parsed):
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict) and "name" in parsed:
+                tool_args = parsed.get("args") or parsed.get("arguments") or parsed.get("parameters") or {}
+                print(f"[tool_parse] Strategy 3 success: {parsed.get('name')}")
                 return {
                     "name": parsed.get("name"),
-                    "arguments": parsed.get("args", parsed.get("arguments", {}))
+                    "arguments": tool_args if isinstance(tool_args, dict) else {}
                 }
         except json.JSONDecodeError:
             continue
@@ -317,6 +337,7 @@ async def transcribe_and_notify(
     import tempfile
     import os
     
+    t_start = time.perf_counter()
     try:
         audio_bytes = base64.b64decode(audio_b64)
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
@@ -325,6 +346,9 @@ async def transcribe_and_notify(
         
         transcription = await transcribe(temp_path, language)
         os.unlink(temp_path)
+        
+        t_transcribe_ms = (time.perf_counter() - t_start) * 1000.0
+        print(f"[transcription] Completed in {t_transcribe_ms:.0f}ms: '{transcription['text'][:80]}...'")
         
         # Send transcript to client (for UI display / DB logging)
         await safe_send_json(websocket, {
@@ -336,10 +360,17 @@ async def transcribe_and_notify(
         
         # Update conversation history with transcript text (for context)
         # Find the last user entry and update it
+        updated = False
         for msg in reversed(conversation_history):
             if msg.get("role") == "user" and msg.get("audio_b64") == audio_b64:
+                old_content = msg["content"]
                 msg["content"] = transcription["text"]
+                print(f"[transcription] Updated history entry: '{old_content}' -> '{transcription['text'][:50]}...'")
+                updated = True
                 break
+        
+        if not updated:
+            print(f"[transcription] WARNING: Could not find matching history entry to update")
                 
     except Exception as e:
         print(f"Background transcription error: {e}")
@@ -353,12 +384,20 @@ async def stream_inference_with_history(
     turns = [{"role": "system", "content": system_prompt}]
     
     # Keep only the last few turns to limit prompt growth (latency).
-    for msg in (conversation_history[-3:] if conversation_history else []):
+    # Increased from 3 to 6 for better context retention.
+    history_slice = conversation_history[-6:] if conversation_history else []
+    included_turns = []
+    for msg in history_slice:
         role = msg.get("role")
         content = msg.get("content")
         
         if role == "user":
-            turns.append({"role": "user", "content": content or ""})
+            # Skip if content is just placeholder or audio marker
+            if not content or content in ("[audio input]", "<|audio|>"):
+                print(f"[history] Skipping user turn (no transcript yet): {content[:30] if content else 'empty'}...")
+                continue
+            turns.append({"role": "user", "content": content})
+            included_turns.append(f"user: {content[:50]}...")
         elif role == "assistant":
             if msg.get("tool_calls"):
                 tool_call = msg["tool_calls"][0]["function"]
@@ -366,8 +405,10 @@ async def stream_inference_with_history(
                     "role": "assistant",
                     "content": json.dumps({"tool_call": tool_call})
                 })
+                included_turns.append(f"assistant: [tool_call: {tool_call.get('name')}]")
             elif content:
                 turns.append({"role": "assistant", "content": content})
+                included_turns.append(f"assistant: {content[:50]}...")
         elif role == "tool":
             tool_name = msg.get("name", "tool")
             result = msg.get("content", "")
@@ -375,6 +416,9 @@ async def stream_inference_with_history(
                 "role": "user",
                 "content": f"[Tool Result from {tool_name}]: {result}"
             })
+            included_turns.append(f"tool({tool_name}): {result[:30]}...")
+    
+    print(f"[history] Building prompt with {len(included_turns)} turns from {len(history_slice)} in history: {included_turns}")
     
     t_prompt0 = time.perf_counter()
     prompt = tokenizer.apply_chat_template(
@@ -512,15 +556,21 @@ async def stream_inference_with_audio_and_history(
     turns = [{"role": "system", "content": system_prompt}]
     
     # Keep only the last few turns to limit prompt growth (latency).
-    for msg in (conversation_history[-3:] if conversation_history else []):
+    # Increased from 3 to 6 for better context retention.
+    history_slice = conversation_history[-6:] if conversation_history else []
+    included_turns = []
+    for msg in history_slice:
         role = msg.get("role")
         content = msg.get("content")
         
-        if msg.get("audio_b64"):
-            continue
-        
-        if role == "user" and content and content != "<|audio|>":
+        # Include user turns if we have a real transcript (not placeholder)
+        if role == "user":
+            # Skip if content is just placeholder or audio marker
+            if not content or content in ("[audio input]", "<|audio|>"):
+                print(f"[history] Skipping user turn (no transcript yet): {content[:30] if content else 'empty'}...")
+                continue
             turns.append({"role": "user", "content": content})
+            included_turns.append(f"user: {content[:50]}...")
         elif role == "assistant":
             if msg.get("tool_calls"):
                 tool_call = msg["tool_calls"][0]["function"]
@@ -528,8 +578,10 @@ async def stream_inference_with_audio_and_history(
                     "role": "assistant",
                     "content": json.dumps({"tool_call": tool_call})
                 })
+                included_turns.append(f"assistant: [tool_call: {tool_call.get('name')}]")
             elif content:
                 turns.append({"role": "assistant", "content": content})
+                included_turns.append(f"assistant: {content[:50]}...")
         elif role == "tool":
             tool_name = msg.get("name", "tool")
             result = msg.get("content", "")
@@ -537,6 +589,9 @@ async def stream_inference_with_audio_and_history(
                 "role": "user",
                 "content": f"[Tool Result from {tool_name}]: {result}"
             })
+            included_turns.append(f"tool({tool_name}): {result[:30]}...")
+    
+    print(f"[history] Building prompt with {len(included_turns)} turns from {len(history_slice)} in history: {included_turns}")
     
     turns.append({"role": "user", "content": "<|audio|>"})
     
@@ -743,30 +798,70 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     
                     await websocket.send_json({"type": "processing", "status": "new_stage"})
                     
-                    async for chunk in stream_inference_with_history(system_prompt, conversation_history):
-                        tool_call = parse_tool_call(chunk)
-                        if tool_call:
-                            is_valid, error = validate_tool_call(tool_call, tools)
-                            if is_valid:
-                                call_id = str(uuid.uuid4())
-                                pending_tool_calls[call_id] = tool_call.get("name")
-                                await websocket.send_json({
-                                    "type": "tool_call",
-                                    "id": call_id,
-                                    "function": {
-                                        "name": tool_call.get("name"),
-                                        "arguments": tool_call.get("arguments", {})
-                                    }
-                                })
-                                break
-                        await websocket.send_json({
-                            "type": "response",
-                            "text": chunk,
-                            "is_final": False
-                        })
+                    # Generate response after stage change (text-only, no new audio)
+                    full_response = ""
+                    sent_text = ""
+                    tool_call_found = None
                     
-                    if not pending_tool_calls:
-                        await websocket.send_json({
+                    async for chunk in stream_inference_with_history(system_prompt, conversation_history):
+                        clean_chunk = strip_thinking(chunk)
+                        if not clean_chunk:
+                            continue
+                        
+                        full_response += clean_chunk
+                        
+                        # Check for tool call on accumulated text
+                        if '<tool>' in full_response or '"name"' in full_response:
+                            tool_call = parse_tool_call(full_response)
+                            if tool_call:
+                                is_valid, error = validate_tool_call(tool_call, tools)
+                                if is_valid:
+                                    tool_call_found = tool_call
+                                    print(f"[tool] Found valid tool call after stage change: {tool_call}")
+                                    break
+                        
+                        # Stream text to client, holding back potential tool tags
+                        tool_start = full_response.find('<tool')
+                        safe_to_send = full_response[:tool_start] if tool_start >= 0 else full_response
+                        
+                        if len(safe_to_send) > len(sent_text):
+                            delta = safe_to_send[len(sent_text):]
+                            sent_text = safe_to_send
+                            if delta.strip():
+                                if not await safe_send_json(websocket, {
+                                    "type": "response",
+                                    "text": delta,
+                                    "is_final": False
+                                }):
+                                    break
+                    
+                    if tool_call_found:
+                        call_id = str(uuid.uuid4())
+                        pending_tool_calls[call_id] = tool_call_found.get("name")
+                        conversation_history.append({
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "id": call_id,
+                                "function": {
+                                    "name": tool_call_found.get("name"),
+                                    "arguments": tool_call_found.get("arguments", {})
+                                }
+                            }]
+                        })
+                        await safe_send_json(websocket, {
+                            "type": "tool_call",
+                            "id": call_id,
+                            "function": {
+                                "name": tool_call_found.get("name"),
+                                "arguments": tool_call_found.get("arguments", {})
+                            }
+                        })
+                    elif sent_text:
+                        conversation_history.append({
+                            "role": "assistant",
+                            "content": sent_text
+                        })
+                        await safe_send_json(websocket, {
                             "type": "response",
                             "text": "",
                             "is_final": True
@@ -782,30 +877,70 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         })
                         del pending_tool_calls[tool_call_id]
                     
-                    async for chunk in stream_inference_with_history(system_prompt, conversation_history):
-                        tool_call = parse_tool_call(chunk)
-                        if tool_call:
-                            is_valid, error = validate_tool_call(tool_call, tools)
-                            if is_valid:
-                                call_id = str(uuid.uuid4())
-                                pending_tool_calls[call_id] = tool_call.get("name")
-                                await websocket.send_json({
-                                    "type": "tool_call",
-                                    "id": call_id,
-                                    "function": {
-                                        "name": tool_call.get("name"),
-                                        "arguments": tool_call.get("arguments", {})
-                                    }
-                                })
-                                break
-                        await websocket.send_json({
-                            "type": "response",
-                            "text": chunk,
-                            "is_final": False
-                        })
+                    # Generate response after tool result (text-only)
+                    full_response = ""
+                    sent_text = ""
+                    tool_call_found = None
                     
-                    if not pending_tool_calls:
-                        await websocket.send_json({
+                    async for chunk in stream_inference_with_history(system_prompt, conversation_history):
+                        clean_chunk = strip_thinking(chunk)
+                        if not clean_chunk:
+                            continue
+                        
+                        full_response += clean_chunk
+                        
+                        # Check for tool call on accumulated text
+                        if '<tool>' in full_response or '"name"' in full_response:
+                            tool_call = parse_tool_call(full_response)
+                            if tool_call:
+                                is_valid, error = validate_tool_call(tool_call, tools)
+                                if is_valid:
+                                    tool_call_found = tool_call
+                                    print(f"[tool] Found valid tool call after tool result: {tool_call}")
+                                    break
+                        
+                        # Stream text to client, holding back potential tool tags
+                        tool_start = full_response.find('<tool')
+                        safe_to_send = full_response[:tool_start] if tool_start >= 0 else full_response
+                        
+                        if len(safe_to_send) > len(sent_text):
+                            delta = safe_to_send[len(sent_text):]
+                            sent_text = safe_to_send
+                            if delta.strip():
+                                if not await safe_send_json(websocket, {
+                                    "type": "response",
+                                    "text": delta,
+                                    "is_final": False
+                                }):
+                                    break
+                    
+                    if tool_call_found:
+                        call_id = str(uuid.uuid4())
+                        pending_tool_calls[call_id] = tool_call_found.get("name")
+                        conversation_history.append({
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "id": call_id,
+                                "function": {
+                                    "name": tool_call_found.get("name"),
+                                    "arguments": tool_call_found.get("arguments", {})
+                                }
+                            }]
+                        })
+                        await safe_send_json(websocket, {
+                            "type": "tool_call",
+                            "id": call_id,
+                            "function": {
+                                "name": tool_call_found.get("name"),
+                                "arguments": tool_call_found.get("arguments", {})
+                            }
+                        })
+                    elif sent_text:
+                        conversation_history.append({
+                            "role": "assistant",
+                            "content": sent_text
+                        })
+                        await safe_send_json(websocket, {
                             "type": "response",
                             "text": "",
                             "is_final": True
@@ -857,89 +992,85 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                 
                 # Generate response
                 try:
-                    response_text = ""
+                    full_response = ""  # Accumulate full response for tool detection
+                    sent_text = ""  # Track what we've already sent to client
+                    tool_call_found = None
                     
-                    if len(conversation_history) > 1:
-                        async for chunk in stream_inference_with_audio_and_history(
-                            audio_b64, system_prompt, conversation_history
-                        ):
-                            tool_call = parse_tool_call(chunk)
+                    # Choose generator based on history
+                    generator = (
+                        stream_inference_with_audio_and_history(audio_b64, system_prompt, conversation_history)
+                        if len(conversation_history) > 1
+                        else stream_inference_with_audio(audio_b64, system_prompt)
+                    )
+                    
+                    async for chunk in generator:
+                        # Strip thinking blocks
+                        clean_chunk = strip_thinking(chunk)
+                        if not clean_chunk:
+                            continue
+                        
+                        full_response += clean_chunk
+                        
+                        # Check for tool call on ACCUMULATED text (not just chunk)
+                        # Only check if we see potential tool markers
+                        if '<tool>' in full_response or '"name"' in full_response:
+                            tool_call = parse_tool_call(full_response)
                             if tool_call:
                                 is_valid, error = validate_tool_call(tool_call, tools)
                                 if is_valid:
-                                    call_id = str(uuid.uuid4())
-                                    pending_tool_calls[call_id] = tool_call.get("name")
-                                    conversation_history.append({
-                                        "role": "assistant",
-                                        "tool_calls": [{
-                                            "id": call_id,
-                                            "function": {
-                                                "name": tool_call.get("name"),
-                                                "arguments": tool_call.get("arguments", {})
-                                            }
-                                        }]
-                                    })
-                                    await safe_send_json(websocket, {
-                                        "type": "tool_call",
-                                        "id": call_id,
-                                        "function": {
-                                            "name": tool_call.get("name"),
-                                            "arguments": tool_call.get("arguments", {})
-                                        }
-                                    })
+                                    tool_call_found = tool_call
+                                    print(f"[tool] Found valid tool call in accumulated response: {tool_call}")
                                     break
-                            # Strip thinking blocks before sending
-                            clean_chunk = strip_thinking(chunk)
-                            if clean_chunk:
-                                response_text += clean_chunk
+                                else:
+                                    print(f"[tool] Invalid tool call: {error}")
+                        
+                        # Stream text to client, but hold back potential tool call text
+                        # If we see <tool, don't send anything after that point
+                        tool_start = full_response.find('<tool')
+                        if tool_start >= 0:
+                            # Only send text before the tool tag
+                            safe_to_send = full_response[:tool_start]
+                        else:
+                            safe_to_send = full_response
+                        
+                        # Send only new text (delta)
+                        if len(safe_to_send) > len(sent_text):
+                            delta = safe_to_send[len(sent_text):]
+                            sent_text = safe_to_send
+                            if delta.strip():
                                 if not await safe_send_json(websocket, {
                                     "type": "response",
-                                    "text": clean_chunk,
+                                    "text": delta,
                                     "is_final": False
                                 }):
-                                    break  # Client disconnected
-                    else:
-                        async for chunk in stream_inference_with_audio(audio_b64, system_prompt):
-                            tool_call = parse_tool_call(chunk)
-                            if tool_call:
-                                is_valid, error = validate_tool_call(tool_call, tools)
-                                if is_valid:
-                                    call_id = str(uuid.uuid4())
-                                    pending_tool_calls[call_id] = tool_call.get("name")
-                                    conversation_history.append({
-                                        "role": "assistant",
-                                        "tool_calls": [{
-                                            "id": call_id,
-                                            "function": {
-                                                "name": tool_call.get("name"),
-                                                "arguments": tool_call.get("arguments", {})
-                                            }
-                                        }]
-                                    })
-                                    await safe_send_json(websocket, {
-                                        "type": "tool_call",
-                                        "id": call_id,
-                                        "function": {
-                                            "name": tool_call.get("name"),
-                                            "arguments": tool_call.get("arguments", {})
-                                        }
-                                    })
                                     break
-                            # Strip thinking blocks before sending
-                            clean_chunk = strip_thinking(chunk)
-                            if clean_chunk:
-                                response_text += clean_chunk
-                                if not await safe_send_json(websocket, {
-                                    "type": "response",
-                                    "text": clean_chunk,
-                                    "is_final": False
-                                }):
-                                    break  # Client disconnected
                     
-                    if not pending_tool_calls and response_text:
+                    # Handle completion
+                    if tool_call_found:
+                        call_id = str(uuid.uuid4())
+                        pending_tool_calls[call_id] = tool_call_found.get("name")
                         conversation_history.append({
                             "role": "assistant",
-                            "content": response_text
+                            "tool_calls": [{
+                                "id": call_id,
+                                "function": {
+                                    "name": tool_call_found.get("name"),
+                                    "arguments": tool_call_found.get("arguments", {})
+                                }
+                            }]
+                        })
+                        await safe_send_json(websocket, {
+                            "type": "tool_call",
+                            "id": call_id,
+                            "function": {
+                                "name": tool_call_found.get("name"),
+                                "arguments": tool_call_found.get("arguments", {})
+                            }
+                        })
+                    elif sent_text:
+                        conversation_history.append({
+                            "role": "assistant",
+                            "content": sent_text
                         })
                         await safe_send_json(websocket, {
                             "type": "response",

@@ -79,7 +79,6 @@ async def init_models():
         limit_mm_per_prompt={"audio": 1},
         dtype="bfloat16",
         enforce_eager=True,  # Prevent CUDA graph hangs with TP
-        disable_log_requests=True,
     )
     engine = AsyncLLMEngine.from_engine_args(engine_args)
     print(f"[{time.time()-start:.1f}s] AsyncLLMEngine loaded!")

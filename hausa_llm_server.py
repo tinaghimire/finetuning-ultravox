@@ -26,9 +26,9 @@ import os
 import re
 import uuid
 import io
+import time
 from typing import AsyncGenerator, Optional
 import numpy as np
-import librosa
 import soundfile as sf
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -353,7 +353,8 @@ async def stream_inference_with_history(
     """Stream inference continuing from conversation history (for tool results)."""
     turns = [{"role": "system", "content": system_prompt}]
     
-    for msg in conversation_history:
+    # Keep only the last few turns to limit prompt growth (latency).
+    for msg in (conversation_history[-3:] if conversation_history else []):
         role = msg.get("role")
         content = msg.get("content")
         
@@ -376,14 +377,18 @@ async def stream_inference_with_history(
                 "content": f"[Tool Result from {tool_name}]: {result}"
             })
     
+    t_prompt0 = time.perf_counter()
     prompt = tokenizer.apply_chat_template(
         turns,
         tokenize=False,
         add_generation_prompt=True
     )
+    t_prompt_ms = (time.perf_counter() - t_prompt0) * 1000.0
     
     request_id = str(uuid.uuid4())
     prev_text = ""
+    t_gen0 = time.perf_counter()
+    first_token_logged = False
     
     # Use AsyncLLMEngine for true token-by-token streaming
     async for output in engine.generate(prompt, default_sampling_params, request_id):
@@ -394,8 +399,51 @@ async def stream_inference_with_history(
                 delta = current_text[len(prev_text):]
                 clean_delta = clean_response(delta)
                 if clean_delta:
+                    if not first_token_logged:
+                        ttfb_ms = (time.perf_counter() - t_gen0) * 1000.0
+                        print(f"[timing][{request_id}] prompt_build_ms={t_prompt_ms:.1f} ttfb_ms={ttfb_ms:.1f}")
+                        first_token_logged = True
                     yield clean_delta
                 prev_text = current_text
+
+
+def _load_audio_16khz_mono_from_wav_b64(audio_b64: str) -> tuple[np.ndarray, int, float]:
+    """
+    Decode base64-encoded WAV audio and return (audio_array, sample_rate, load_ms).
+
+    The returned audio is:
+    - mono
+    - float32
+    - normalized to [-1, 1] if needed
+    - resampled to 16kHz (linear interpolation) if input sr differs
+    """
+    t0 = time.perf_counter()
+    audio_bytes = base64.b64decode(audio_b64)
+    audio_buffer = io.BytesIO(audio_bytes)
+
+    audio_array, sr = sf.read(audio_buffer, dtype="float32", always_2d=True)
+    # Convert to mono if multi-channel
+    audio_array = audio_array.mean(axis=1)
+
+    target_sr = 16000
+    if sr != target_sr and audio_array.size > 0:
+        # Lightweight resampling (linear). Avoids bringing in heavy deps.
+        src_len = audio_array.shape[0]
+        dst_len = int(round(src_len * (target_sr / float(sr))))
+        if dst_len <= 1:
+            audio_array = audio_array[:1]
+        else:
+            x_old = np.linspace(0.0, 1.0, num=src_len, endpoint=True)
+            x_new = np.linspace(0.0, 1.0, num=dst_len, endpoint=True)
+            audio_array = np.interp(x_new, x_old, audio_array).astype(np.float32, copy=False)
+        sr = target_sr
+
+    max_abs = float(np.abs(audio_array).max()) if audio_array.size else 0.0
+    if max_abs > 1.0:
+        audio_array = (audio_array / max_abs).astype(np.float32, copy=False)
+
+    load_ms = (time.perf_counter() - t0) * 1000.0
+    return audio_array, sr, load_ms
 
 
 async def stream_inference_with_audio(
@@ -403,28 +451,21 @@ async def stream_inference_with_audio(
     system_prompt: str
 ) -> AsyncGenerator[str, None]:
     """Stream inference from audio input using vLLM multimodal with TRUE streaming."""
-    audio_bytes = base64.b64decode(audio_b64)
-    audio_buffer = io.BytesIO(audio_bytes)
-    
-    audio_array, sr = librosa.load(audio_buffer, sr=16000)
-    
-    print(f"Audio loaded: shape={audio_array.shape}, duration={len(audio_array)/sr:.2f}s")
-    
-    if audio_array.dtype != np.float32:
-        audio_array = audio_array.astype(np.float32)
-    if np.abs(audio_array).max() > 1.0:
-        audio_array = audio_array / np.abs(audio_array).max()
+    audio_array, sr, audio_load_ms = _load_audio_16khz_mono_from_wav_b64(audio_b64)
+    print(f"Audio loaded: shape={audio_array.shape}, duration={len(audio_array)/sr:.2f}s, load_ms={audio_load_ms:.1f}")
     
     turns = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": "<|audio|>"}
     ]
     
+    t_prompt0 = time.perf_counter()
     prompt = tokenizer.apply_chat_template(
         turns,
         tokenize=False,
         add_generation_prompt=True
     )
+    t_prompt_ms = (time.perf_counter() - t_prompt0) * 1000.0
     
     # For multimodal, use dict input with prompt and multi_modal_data
     inputs = {
@@ -434,6 +475,8 @@ async def stream_inference_with_audio(
     
     request_id = str(uuid.uuid4())
     prev_text = ""
+    t_gen0 = time.perf_counter()
+    first_token_logged = False
     
     # Use AsyncLLMEngine for true token-by-token streaming
     async for output in engine.generate(inputs, default_sampling_params, request_id):
@@ -444,6 +487,13 @@ async def stream_inference_with_audio(
                 delta = current_text[len(prev_text):]
                 clean_delta = clean_response(delta)
                 if clean_delta:
+                    if not first_token_logged:
+                        ttfb_ms = (time.perf_counter() - t_gen0) * 1000.0
+                        print(
+                            f"[timing][{request_id}] audio_load_ms={audio_load_ms:.1f} "
+                            f"prompt_build_ms={t_prompt_ms:.1f} ttfb_ms={ttfb_ms:.1f}"
+                        )
+                        first_token_logged = True
                     yield clean_delta
                 prev_text = current_text
     
@@ -456,22 +506,14 @@ async def stream_inference_with_audio_and_history(
     conversation_history: list
 ) -> AsyncGenerator[str, None]:
     """Stream inference with conversation history AND new audio with TRUE streaming."""
-    audio_bytes = base64.b64decode(audio_b64)
-    audio_buffer = io.BytesIO(audio_bytes)
-    
-    audio_array, sr = librosa.load(audio_buffer, sr=16000)
-    
-    print(f"Audio loaded (with history): shape={audio_array.shape}, duration={len(audio_array)/sr:.2f}s")
+    audio_array, sr, audio_load_ms = _load_audio_16khz_mono_from_wav_b64(audio_b64)
+    print(f"Audio loaded (with history): shape={audio_array.shape}, duration={len(audio_array)/sr:.2f}s, load_ms={audio_load_ms:.1f}")
     print(f"Conversation history: {len(conversation_history)} turns")
-    
-    if audio_array.dtype != np.float32:
-        audio_array = audio_array.astype(np.float32)
-    if np.abs(audio_array).max() > 1.0:
-        audio_array = audio_array / np.abs(audio_array).max()
     
     turns = [{"role": "system", "content": system_prompt}]
     
-    for msg in conversation_history:
+    # Keep only the last few turns to limit prompt growth (latency).
+    for msg in (conversation_history[-3:] if conversation_history else []):
         role = msg.get("role")
         content = msg.get("content")
         
@@ -499,11 +541,13 @@ async def stream_inference_with_audio_and_history(
     
     turns.append({"role": "user", "content": "<|audio|>"})
     
+    t_prompt0 = time.perf_counter()
     prompt = tokenizer.apply_chat_template(
         turns,
         tokenize=False,
         add_generation_prompt=True
     )
+    t_prompt_ms = (time.perf_counter() - t_prompt0) * 1000.0
     
     # For multimodal, use dict input with prompt and multi_modal_data
     inputs = {
@@ -513,6 +557,8 @@ async def stream_inference_with_audio_and_history(
     
     request_id = str(uuid.uuid4())
     prev_text = ""
+    t_gen0 = time.perf_counter()
+    first_token_logged = False
     
     # Use AsyncLLMEngine for true token-by-token streaming
     async for output in engine.generate(inputs, default_sampling_params, request_id):
@@ -523,6 +569,13 @@ async def stream_inference_with_audio_and_history(
                 delta = current_text[len(prev_text):]
                 clean_delta = clean_response(delta)
                 if clean_delta:
+                    if not first_token_logged:
+                        ttfb_ms = (time.perf_counter() - t_gen0) * 1000.0
+                        print(
+                            f"[timing][{request_id}] audio_load_ms={audio_load_ms:.1f} "
+                            f"prompt_build_ms={t_prompt_ms:.1f} ttfb_ms={ttfb_ms:.1f}"
+                        )
+                        first_token_logged = True
                     yield clean_delta
                 prev_text = current_text
     

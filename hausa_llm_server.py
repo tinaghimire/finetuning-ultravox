@@ -125,7 +125,8 @@ def strip_thinking(text: str) -> str:
     text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
     # Remove incomplete opening think tag at end (streaming)
     text = re.sub(r'<think>.*$', '', text, flags=re.DOTALL)
-    return text.strip()
+    # Don't strip - preserve leading/trailing spaces for proper token spacing
+    return text
 
 
 # Base system instructions
@@ -866,7 +867,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         if len(safe_to_send) > len(sent_text):
                             delta = safe_to_send[len(sent_text):]
                             sent_text = safe_to_send
-                            if delta.strip():
+                            if delta:
                                 if not await safe_send_json(websocket, {
                                     "type": "response",
                                     "text": delta,
@@ -945,7 +946,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         if len(safe_to_send) > len(sent_text):
                             delta = safe_to_send[len(sent_text):]
                             sent_text = safe_to_send
-                            if delta.strip():
+                            if delta:
                                 if not await safe_send_json(websocket, {
                                     "type": "response",
                                     "text": delta,
@@ -1076,7 +1077,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         if len(safe_to_send) > len(sent_text):
                             delta = safe_to_send[len(sent_text):]
                             sent_text = safe_to_send
-                            if delta.strip():
+                            if delta:
                                 if not await safe_send_json(websocket, {
                                     "type": "response",
                                     "text": delta,

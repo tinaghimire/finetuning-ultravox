@@ -281,19 +281,58 @@ def validate_tool_call(tool_call, available_tools):
 
 
 def clean_response(text):
-    """Clean noise patterns from response."""
+    """Clean noise patterns from response while preserving spacing."""
     noise_patterns = ["(noise)", "(laughs)", "(laughter)", "(music)", "[noise]", "(applause)", "(cough)"]
     clean_text = text
     for noise in noise_patterns:
         clean_text = clean_text.replace(noise, "")
-    return " ".join(clean_text.split())
+    # Only strip beginning/end, preserve internal spacing for tokens
+    return clean_text
+
+
+# Valid Whisper language codes
+WHISPER_LANGUAGE_CODES = {
+    "af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs", 
+    "ca", "cs", "cy", "da", "de", "el", "en", "es", "et", "eu", "fa", "fi", 
+    "fo", "fr", "gl", "gu", "ha", "haw", "he", "hi", "hr", "ht", "hu", "hy", 
+    "id", "is", "it", "ja", "jw", "ka", "kk", "km", "kn", "ko", "la", "lb", 
+    "ln", "lo", "lt", "lv", "mg", "mi", "mk", "ml", "mn", "mr", "ms", "mt", 
+    "my", "ne", "nl", "nn", "no", "oc", "pa", "pl", "ps", "pt", "ro", "ru", 
+    "sa", "sd", "si", "sk", "sl", "sn", "so", "sq", "sr", "su", "sv", "sw", 
+    "ta", "te", "tg", "th", "tk", "tl", "tr", "tt", "uk", "ur", "uz", "vi", 
+    "yi", "yo", "zh", "yue"
+}
+
+
+def normalize_language_code(language: str) -> str:
+    """
+    Normalize language code to Whisper-compatible format.
+    E.g., 'en-NG' -> 'en', 'ha-NG' -> 'ha', 'en' -> 'en'
+    """
+    if not language:
+        return None
+    
+    # Already valid
+    if language.lower() in WHISPER_LANGUAGE_CODES:
+        return language.lower()
+    
+    # Try extracting base language (e.g., 'en-NG' -> 'en')
+    base_lang = language.split("-")[0].lower()
+    if base_lang in WHISPER_LANGUAGE_CODES:
+        return base_lang
+    
+    # Unknown language - let Whisper auto-detect
+    return None
 
 
 def transcribe_sync(audio_path: str, language: str = None) -> dict:
     """Synchronous transcription with Whisper."""
+    # Normalize language code for Whisper
+    whisper_lang = normalize_language_code(language)
+    
     segments, info = whisper.transcribe(
         audio_path,
-        language=language,
+        language=whisper_lang,
         beam_size=5,
         vad_filter=True,
     )

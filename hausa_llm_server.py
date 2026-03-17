@@ -427,6 +427,7 @@ async def stream_inference_with_history(
     # Increased from 3 to 6 for better context retention.
     history_slice = conversation_history[-6:] if conversation_history else []
     included_turns = []
+    last_role = None  # Track last role to prevent consecutive same-role turns
     for msg in history_slice:
         role = msg.get("role")
         content = msg.get("content")
@@ -438,7 +439,14 @@ async def stream_inference_with_history(
                 continue
             turns.append({"role": "user", "content": content})
             included_turns.append(f"user: {content[:50]}...")
+            last_role = "user"
         elif role == "assistant":
+            # Prevent consecutive assistant turns (confuses model)
+            if last_role == "assistant":
+                # Replace previous assistant turn with this one (keep most recent)
+                turns.pop()
+                included_turns.pop()
+                print(f"[history] Replacing previous assistant turn with more recent one")
             if msg.get("tool_calls"):
                 tool_call = msg["tool_calls"][0]["function"]
                 turns.append({
@@ -449,6 +457,7 @@ async def stream_inference_with_history(
             elif content:
                 turns.append({"role": "assistant", "content": content})
                 included_turns.append(f"assistant: {content[:50]}...")
+            last_role = "assistant"
         elif role == "tool":
             tool_name = msg.get("name", "tool")
             result = msg.get("content", "")
@@ -457,6 +466,7 @@ async def stream_inference_with_history(
                 "content": f"[Tool Result from {tool_name}]: {result}"
             })
             included_turns.append(f"tool({tool_name}): {result[:30]}...")
+            last_role = "tool"
     
     print(f"[history] Building prompt with {len(included_turns)} turns from {len(history_slice)} in history: {included_turns}")
     
@@ -599,6 +609,7 @@ async def stream_inference_with_audio_and_history(
     # Increased from 3 to 6 for better context retention.
     history_slice = conversation_history[-6:] if conversation_history else []
     included_turns = []
+    last_role = None  # Track last role to prevent consecutive same-role turns
     for msg in history_slice:
         role = msg.get("role")
         content = msg.get("content")
@@ -611,7 +622,14 @@ async def stream_inference_with_audio_and_history(
                 continue
             turns.append({"role": "user", "content": content})
             included_turns.append(f"user: {content[:50]}...")
+            last_role = "user"
         elif role == "assistant":
+            # Prevent consecutive assistant turns (confuses model)
+            if last_role == "assistant":
+                # Replace previous assistant turn with this one (keep most recent)
+                turns.pop()
+                included_turns.pop()
+                print(f"[history] Replacing previous assistant turn with more recent one")
             if msg.get("tool_calls"):
                 tool_call = msg["tool_calls"][0]["function"]
                 turns.append({
@@ -622,6 +640,7 @@ async def stream_inference_with_audio_and_history(
             elif content:
                 turns.append({"role": "assistant", "content": content})
                 included_turns.append(f"assistant: {content[:50]}...")
+            last_role = "assistant"
         elif role == "tool":
             tool_name = msg.get("name", "tool")
             result = msg.get("content", "")
@@ -630,6 +649,7 @@ async def stream_inference_with_audio_and_history(
                 "content": f"[Tool Result from {tool_name}]: {result}"
             })
             included_turns.append(f"tool({tool_name}): {result[:30]}...")
+            last_role = "tool"
     
     print(f"[history] Building prompt with {len(included_turns)} turns from {len(history_slice)} in history: {included_turns}")
     

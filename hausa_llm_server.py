@@ -6,6 +6,7 @@ This is a standalone WebSocket server adapted from hausa-main-realtime.py
 for running on Vast.ai with 2x A100 GPUs.
 
 Features:
+- POST /v1/summary for text-only call summarization (OpenAI-style messages body)
 - WebSocket streaming at /v1/realtime
 - Direct audio input via vLLM multimodal
 - Tool calling via <tool> tag parsing
@@ -27,16 +28,20 @@ import re
 import uuid
 import io
 import time
-from typing import AsyncGenerator, Optional
+from datetime import datetime, timezone
+from typing import Any, AsyncGenerator, Dict, List, Optional
 import numpy as np
 import soundfile as sf
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from starlette.websockets import WebSocketState
 import uvicorn
 
 # Model configuration (overridable via environment)
 MODEL_NAME = os.environ.get("MODEL_NAME", "fixie-ai/ultravox-v0_6-qwen-3-32b")
+# Client-facing model id for APIs that expect MULTIMODAL_LLM_MODEL; must match loaded MODEL_NAME in normal setups.
+MULTIMODAL_LLM_MODEL = os.environ.get("MULTIMODAL_LLM_MODEL", MODEL_NAME)
 N_GPU = int(os.environ.get("N_GPU", "4"))
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3")
 # Lower MAX_MODEL_LEN to reduce KV cache and fit on fewer GPUs (e.g. 512 for 2 GPUs when 8192 OOMs)
@@ -48,6 +53,96 @@ engine = None  # AsyncLLMEngine for streaming
 tokenizer = None
 whisper = None
 default_sampling_params = None
+
+# Best-effort durable conversation archive (in-memory for process lifetime).
+# Keyed by session_id so clients can retrieve conversation after abrupt disconnect.
+conversation_archive: Dict[str, Dict[str, Any]] = {}
+conversation_archive_lock = asyncio.Lock()
+
+
+def now_iso_utc() -> str:
+    """Return UTC timestamp as ISO-8601 with milliseconds and trailing Z."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def normalize_iso_utc(value: Any) -> str:
+    """Normalize a timestamp-like value to ISO-8601 UTC with trailing Z."""
+    if isinstance(value, datetime):
+        dt = value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    if isinstance(value, str):
+        text = value.strip()
+        if text:
+            try:
+                dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                else:
+                    dt = dt.astimezone(timezone.utc)
+                return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            except ValueError:
+                pass
+
+    return now_iso_utc()
+
+
+def append_history(history: List[Dict[str, Any]], message: Dict[str, Any]) -> None:
+    """Append a history message and ensure it has a timestamp."""
+    msg = dict(message)
+    msg.setdefault("timestamp", now_iso_utc())
+    history.append(msg)
+
+
+def build_final_history(history: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """
+    Build client-facing conversation history.
+
+    Includes only user/assistant text turns with timestamp, and replaces missing
+    user transcription placeholders with "No transcript available."
+    """
+    ordered_items: List[tuple] = []
+    for msg in history:
+        role = msg.get("role")
+        if role not in ("user", "assistant"):
+            continue
+
+        content = msg.get("content", "")
+        if role == "user" and (not content or content == "[audio input]" or content == "<|audio|>"):
+            content = "No transcript available."
+
+        timestamp = normalize_iso_utc(msg.get("timestamp"))
+        ordered_items.append((
+            timestamp,
+            {
+            "role": role,
+            "content": str(content),
+            "timestamp": timestamp,
+            },
+        ))
+    ordered_items.sort(key=lambda item: item[0])
+    return [item[1] for item in ordered_items]
+
+
+async def persist_final_history(session_id: str, history: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Persist filtered conversation history for fallback retrieval."""
+    saved_at = now_iso_utc()
+    history_version = int(time.time() * 1000)
+    final_history = build_final_history(history)
+    payload: Dict[str, Any] = {
+        "session_id": session_id,
+        "saved_at": saved_at,
+        "history_version": history_version,
+    }
+    # Omit conversation_history when empty so clients keep local history.
+    if final_history:
+        payload["conversation_history"] = final_history
+        # Backward-compatible alias; clients should prefer conversation_history.
+        payload["history"] = final_history
+
+    async with conversation_archive_lock:
+        conversation_archive[session_id] = payload
+    return payload
 
 
 async def init_models():
@@ -118,13 +213,15 @@ async def safe_send_json(websocket: WebSocket, data: dict) -> bool:
 
 def strip_thinking(text: str) -> str:
     """
-    Remove <think>...</think> blocks from LLM output.
+    Remove <think>...</think> blocks and stray think tags from LLM output.
     Qwen models may use chain-of-thought reasoning that shouldn't be sent to users.
     """
     # Remove complete think blocks
     text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
     # Remove incomplete opening think tag at end (streaming)
     text = re.sub(r'<think>.*$', '', text, flags=re.DOTALL)
+    # Remove standalone think tags that may appear in streamed chunks
+    text = re.sub(r'</?think>', '', text)
     # Don't strip - preserve leading/trailing spaces for proper token spacing
     return text
 
@@ -696,6 +793,72 @@ async def stream_inference_with_audio_and_history(
     print(f"Generation with history complete: '{prev_text[:100]}...'")
 
 
+async def generate_text_completion_from_turns(
+    turns: List[Dict[str, str]],
+    sampling_params,
+) -> str:
+    """
+    Run a single completion from chat turns (system / user / assistant) with no audio.
+
+    Aggregates streamed engine output into one string. Used for call summarization
+    and other text-only paths that share the same vLLM engine as realtime inference.
+
+    Args:
+        turns: OpenAI-style messages, each with ``role`` and ``content`` keys.
+        sampling_params: vLLM ``SamplingParams`` for this request.
+
+    Returns:
+        The full generated text (decoded tokens concatenated), after ``clean_response``.
+    """
+    t_prompt0 = time.perf_counter()
+    prompt = tokenizer.apply_chat_template(
+        turns,
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    t_prompt_ms = (time.perf_counter() - t_prompt0) * 1000.0
+
+    request_id = str(uuid.uuid4())
+    prev_text = ""
+    t_gen0 = time.perf_counter()
+    first_token_logged = False
+
+    async for output in engine.generate(prompt, sampling_params, request_id):
+        if output.outputs:
+            current_text = output.outputs[0].text
+            if len(current_text) > len(prev_text):
+                delta = current_text[len(prev_text):]
+                clean_delta = clean_response(delta)
+                if clean_delta:
+                    if not first_token_logged:
+                        ttfb_ms = (time.perf_counter() - t_gen0) * 1000.0
+                        print(
+                            f"[timing][summary][{request_id}] prompt_build_ms={t_prompt_ms:.1f} "
+                            f"ttfb_ms={ttfb_ms:.1f}"
+                        )
+                        first_token_logged = True
+                prev_text = current_text
+
+    return clean_response(prev_text)
+
+
+class SummaryMessageModel(BaseModel):
+    """One chat message in a summary request."""
+
+    role: str = Field(..., description="Message role: system, user, or assistant.")
+    content: str = Field(..., description="Message body text.")
+
+
+class SummaryRequestModel(BaseModel):
+    """Request body for POST /v1/summary (call transcript summarization)."""
+
+    model: str = Field(..., description="Must match the server's MULTIMODAL_LLM_MODEL.")
+    messages: List[SummaryMessageModel] = Field(
+        ...,
+        description="Typically system (instructions) plus user (transcript to summarize).",
+    )
+
+
 # FastAPI app
 app = FastAPI(title="Hausa Voice Realtime API")
 
@@ -717,6 +880,104 @@ async def list_models():
         "object": "list",
         "data": [{"id": MODEL_NAME, "object": "model"}]
     }
+
+
+@app.get("/v1/conversations/{session_id}")
+async def get_conversation_history(session_id: str):
+    """
+    Retrieve archived final conversation history for a session.
+
+    This endpoint is the durable fallback when websocket disconnects abruptly.
+    """
+    async with conversation_archive_lock:
+        session_data = conversation_archive.get(session_id)
+        if not session_data:
+            return JSONResponse(
+                status_code=404,
+                content={"error": "session_not_found", "session_id": session_id},
+            )
+        response: Dict[str, Any] = {
+            "session_id": session_id,
+            "saved_at": session_data.get("saved_at"),
+            "history_version": session_data.get("history_version"),
+        }
+        conversation_history = session_data.get("conversation_history")
+        if conversation_history is None and session_data.get("history") is not None:
+            conversation_history = session_data.get("history")
+        # Omit conversation_history when empty so clients keep local history.
+        if conversation_history:
+            response["conversation_history"] = conversation_history
+            response["history"] = conversation_history
+        return response
+
+
+@app.post("/v1/summary")
+async def summarize_call(request: SummaryRequestModel):
+    """
+    Generate a plain-text summary from a system prompt plus transcript (or similar) messages.
+
+    The client must send ``model`` equal to the server's ``MULTIMODAL_LLM_MODEL`` environment
+    value (default: same as ``MODEL_NAME``). Completion is text-only (no audio).
+    """
+    if request.model != MULTIMODAL_LLM_MODEL:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "invalid_model",
+                "expected": MULTIMODAL_LLM_MODEL,
+                "received": request.model,
+            },
+        )
+
+    if not request.messages:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "messages_required"},
+        )
+
+    turns: List[Dict[str, str]] = []
+    for msg in request.messages:
+        role = msg.role.strip().lower()
+        if role not in ("system", "user", "assistant"):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "invalid_role", "role": msg.role},
+            )
+        if not (msg.content or "").strip():
+            return JSONResponse(
+                status_code=400,
+                content={"error": "empty_content", "role": msg.role},
+            )
+        turns.append({"role": role, "content": msg.content})
+
+    if not any(t["role"] == "user" for t in turns):
+        return JSONResponse(
+            status_code=400,
+            content={"error": "user_message_required"},
+        )
+
+    try:
+        from vllm import SamplingParams
+
+        summary_params = SamplingParams(
+            temperature=0.3,
+            top_p=0.9,
+            max_tokens=1024,
+            repetition_penalty=1.1,
+        )
+        text = await generate_text_completion_from_turns(turns, summary_params)
+        text = strip_thinking(text).strip()
+    except Exception as e:
+        print(f"Summary inference error: {e}")
+        import traceback
+
+        traceback.print_exc()
+        return JSONResponse(
+            status_code=500,
+            content={"error": "inference_failed", "detail": str(e)},
+        )
+
+    return {"choices": [{"message": {"content": text}}]}
 
 
 @app.websocket("/v1/realtime")
@@ -746,6 +1007,7 @@ async def realtime_endpoint(websocket: WebSocket):
     tools = []
     pending_tool_calls = {}
     conversation_history = []
+    session_id = str(uuid.uuid4())
     
     default_prompt = """You are a helpful voice assistant.
 Respond naturally to what the user says.
@@ -795,9 +1057,10 @@ If you cannot understand the audio, ask the user to repeat themselves."""
         if "initialMessages" in stage_config:
             conversation_history.clear()
             for msg in stage_config["initialMessages"]:
-                conversation_history.append({
+                append_history(conversation_history, {
                     "role": msg.get("role", "user").lower().replace("message_role_", ""),
-                    "content": msg.get("text", "")
+                    "content": msg.get("text", ""),
+                    "timestamp": msg.get("timestamp"),
                 })
             print(f"Stage {current_stage['id']}: Reset history with {len(stage_config['initialMessages'])} messages")
         
@@ -823,10 +1086,54 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                 if tools:
                     print(f"Tools registered: {[t.get('name') for t in tools]}")
                 
-                await websocket.send_json({
+                session_id = message.get("session_id") or message.get("call_id") or session_id
+                incoming_history_raw = message.get("conversation_history")
+                if incoming_history_raw is None and message.get("history") is not None:
+                    incoming_history_raw = message.get("history")
+
+                normalized_incoming_history: List[Dict[str, str]] = []
+                if isinstance(incoming_history_raw, list):
+                    for item in incoming_history_raw:
+                        if not isinstance(item, dict):
+                            continue
+                        role = str(item.get("role", "")).strip().lower()
+                        if role not in ("user", "assistant"):
+                            continue
+                        normalized_incoming_history.append({
+                            "role": role,
+                            "content": str(item.get("content", "")),
+                            "timestamp": normalize_iso_utc(item.get("timestamp")),
+                        })
+                normalized_incoming_history.sort(key=lambda entry: entry["timestamp"])
+                if normalized_incoming_history:
+                    conversation_history.clear()
+                    for entry in normalized_incoming_history:
+                        append_history(conversation_history, entry)
+
+                archived_payload = None
+                async with conversation_archive_lock:
+                    archived_payload = conversation_archive.get(session_id)
+
+                config_ack_payload = {
                     "type": "config_ack",
-                    "tools_registered": len(tools)
-                })
+                    "tools_registered": len(tools),
+                    "session_id": session_id,
+                }
+                if normalized_incoming_history:
+                    config_ack_payload["saved_at"] = now_iso_utc()
+                    config_ack_payload["history_version"] = int(time.time() * 1000)
+                    config_ack_payload["conversation_history"] = normalized_incoming_history
+                    # Backward-compatible alias.
+                    config_ack_payload["history"] = normalized_incoming_history
+                elif archived_payload:
+                    config_ack_payload["saved_at"] = archived_payload.get("saved_at")
+                    config_ack_payload["history_version"] = archived_payload.get("history_version")
+                    if archived_payload.get("conversation_history"):
+                        config_ack_payload["conversation_history"] = archived_payload["conversation_history"]
+                        # Backward-compatible alias.
+                        config_ack_payload["history"] = archived_payload["conversation_history"]
+
+                await websocket.send_json(config_ack_payload)
             
             elif msg_type == "tool_result":
                 tool_call_id = message.get("tool_call_id")
@@ -849,7 +1156,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     
                     if tool_call_id in pending_tool_calls:
                         tool_name = pending_tool_calls[tool_call_id]
-                        conversation_history.append({
+                        append_history(conversation_history, {
                             "role": "tool",
                             "name": tool_name,
                             "content": tool_result_text
@@ -898,7 +1205,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     if tool_call_found:
                         call_id = str(uuid.uuid4())
                         pending_tool_calls[call_id] = tool_call_found.get("name")
-                        conversation_history.append({
+                        append_history(conversation_history, {
                             "role": "assistant",
                             "tool_calls": [{
                                 "id": call_id,
@@ -917,7 +1224,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             }
                         })
                     elif sent_text:
-                        conversation_history.append({
+                        append_history(conversation_history, {
                             "role": "assistant",
                             "content": sent_text
                         })
@@ -930,7 +1237,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     # Normal tool result (no stage change)
                     if tool_call_id in pending_tool_calls:
                         tool_name = pending_tool_calls[tool_call_id]
-                        conversation_history.append({
+                        append_history(conversation_history, {
                             "role": "tool",
                             "name": tool_name,
                             "content": result
@@ -977,7 +1284,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     if tool_call_found:
                         call_id = str(uuid.uuid4())
                         pending_tool_calls[call_id] = tool_call_found.get("name")
-                        conversation_history.append({
+                        append_history(conversation_history, {
                             "role": "assistant",
                             "tool_calls": [{
                                 "id": call_id,
@@ -996,7 +1303,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             }
                         })
                     elif sent_text:
-                        conversation_history.append({
+                        append_history(conversation_history, {
                             "role": "assistant",
                             "content": sent_text
                         })
@@ -1038,7 +1345,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     audio_b64 = base64.b64encode(wav_buffer.read()).decode()
                 
                 # Add user message placeholder immediately (will be updated with transcript later)
-                conversation_history.append({
+                append_history(conversation_history, {
                     "role": "user",
                     "content": "[audio input]",  # Placeholder until transcription completes
                     "audio_b64": audio_b64
@@ -1109,7 +1416,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     if tool_call_found:
                         call_id = str(uuid.uuid4())
                         pending_tool_calls[call_id] = tool_call_found.get("name")
-                        conversation_history.append({
+                        append_history(conversation_history, {
                             "role": "assistant",
                             "tool_calls": [{
                                 "id": call_id,
@@ -1128,7 +1435,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             }
                         })
                     elif sent_text:
-                        conversation_history.append({
+                        append_history(conversation_history, {
                             "role": "assistant",
                             "content": sent_text
                         })
@@ -1164,13 +1471,34 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     "voice": new_stage.get("voice"),
                     "tools_count": len(tools),
                 })
+
+            elif msg_type in ("get_history", "close"):
+                archived_payload = await persist_final_history(session_id, conversation_history)
+                final_history_payload = {
+                    "type": "final_history",
+                    "session_id": session_id,
+                    "saved_at": archived_payload.get("saved_at"),
+                    "history_version": archived_payload.get("history_version"),
+                }
+                if archived_payload.get("conversation_history"):
+                    final_history_payload["conversation_history"] = archived_payload["conversation_history"]
+                    # Backward-compatible alias.
+                    final_history_payload["history"] = archived_payload["conversation_history"]
+
+                await safe_send_json(websocket, final_history_payload)
+                if msg_type == "close":
+                    await safe_send_json(websocket, {"type": "closing", "session_id": session_id})
+                    await websocket.close()
+                    break
     
     except WebSocketDisconnect:
         print("WebSocket disconnected")
+        await persist_final_history(session_id, conversation_history)
     except Exception as e:
         print(f"WebSocket error: {e}")
         import traceback
         traceback.print_exc()
+        await persist_final_history(session_id, conversation_history)
         try:
             await websocket.send_json({"type": "error", "message": str(e)})
         except:

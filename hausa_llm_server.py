@@ -39,14 +39,94 @@ from starlette.websockets import WebSocketState
 import uvicorn
 
 # Model configuration (overridable via environment)
-MODEL_NAME = os.environ.get("MODEL_NAME", "fixie-ai/ultravox-v0_6-qwen-3-32b")
+MODEL_NAME = os.environ.get("MODEL_NAME", "fixie-ai/ultravox-v0_5_llama-3_3-70b")
 # Client-facing model id for APIs that expect MULTIMODAL_LLM_MODEL; must match loaded MODEL_NAME in normal setups.
 MULTIMODAL_LLM_MODEL = os.environ.get("MULTIMODAL_LLM_MODEL", MODEL_NAME)
 N_GPU = int(os.environ.get("N_GPU", "4"))
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3")
-# Lower MAX_MODEL_LEN to reduce KV cache and fit on fewer GPUs (e.g. 512 for 2 GPUs when 8192 OOMs)
-MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", "8192"))
+# Llama 3.3 70B supports 128K context - use 16K for good balance of context vs memory/latency
+MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", "16384"))
 GPU_MEMORY_UTILIZATION = float(os.environ.get("GPU_MEMORY_UTILIZATION", "0.90"))
+# Conversation history sliding window - 70B can handle more context
+MAX_HISTORY_TURNS = int(os.environ.get("MAX_HISTORY_TURNS", "12"))
+
+
+def extract_context_from_tool_result(tool_name: str, result: str, context_summary: dict) -> None:
+    """
+    Extract important facts from tool results to preserve across sliding window.
+    Modifies context_summary in-place.
+    """
+    try:
+        data = json.loads(result) if isinstance(result, str) else result
+    except (json.JSONDecodeError, TypeError):
+        data = {"raw": result}
+    
+    if tool_name == "getAccountBalance":
+        if "balance" in data:
+            context_summary["balance"] = data["balance"]
+        if "currency" in data:
+            context_summary["currency"] = data.get("currency", "NGN")
+        if "lastUpdated" in data:
+            context_summary["balance_checked"] = True
+    
+    elif tool_name == "getCustomerProfile":
+        if "name" in data:
+            context_summary["customer_name"] = data["name"]
+        if "firstName" in data:
+            context_summary["customer_name"] = data.get("firstName", "")
+        if "accountType" in data:
+            context_summary["account_type"] = data["accountType"]
+        if "phoneNumber" in data:
+            context_summary["phone_number"] = data["phoneNumber"]
+    
+    elif tool_name == "getCvmOffers":
+        offers = data.get("offers", data.get("availableOffers", []))
+        if offers:
+            context_summary["available_offers"] = [
+                {"id": o.get("subscriptionId", o.get("id")), "name": o.get("offerDescription", o.get("name"))}
+                for o in offers[:3]  # Keep top 3
+            ]
+    
+    elif tool_name == "activateCvmOffer":
+        if data.get("success") or data.get("status") == "success":
+            offer_id = data.get("subscriptionId", data.get("offerId", ""))
+            context_summary["activated_offers"] = context_summary.get("activated_offers", [])
+            context_summary["activated_offers"].append(offer_id)
+    
+    elif tool_name == "getActiveDataBundle":
+        if "bundle" in data or "dataBalance" in data:
+            context_summary["data_bundle"] = data.get("bundle", data.get("dataBalance"))
+    
+    elif tool_name == "knowledge_search":
+        # Don't store KB results - they're already contextual
+        pass
+    
+    print(f"[context] Updated from {tool_name}: {list(context_summary.keys())}")
+
+
+def build_context_injection(context_summary: dict) -> str:
+    """Build a concise context string to inject into the prompt."""
+    if not context_summary:
+        return ""
+    
+    parts = []
+    if "customer_name" in context_summary:
+        parts.append(f"Customer: {context_summary['customer_name']}")
+    if "balance" in context_summary:
+        currency = context_summary.get("currency", "NGN")
+        parts.append(f"Balance: {currency} {context_summary['balance']}")
+    if "data_bundle" in context_summary:
+        parts.append(f"Data: {context_summary['data_bundle']}")
+    if "activated_offers" in context_summary:
+        parts.append(f"Activated offers: {', '.join(context_summary['activated_offers'])}")
+    if "available_offers" in context_summary:
+        offer_names = [o["name"] for o in context_summary["available_offers"]]
+        parts.append(f"Available offers: {', '.join(offer_names)}")
+    
+    if not parts:
+        return ""
+    
+    return "\n\n[Conversation Context]\n" + " | ".join(parts) + "\n"
 
 # Global model instances (initialized on startup)
 engine = None  # AsyncLLMEngine for streaming
@@ -515,14 +595,21 @@ async def transcribe_and_notify(
 
 async def stream_inference_with_history(
     system_prompt: str,
-    conversation_history: list
+    conversation_history: list,
+    context_summary: dict = None
 ) -> AsyncGenerator[str, None]:
     """Stream inference continuing from conversation history (for tool results)."""
-    turns = [{"role": "system", "content": system_prompt}]
+    # Inject context summary into system prompt
+    effective_prompt = system_prompt
+    if context_summary:
+        context_injection = build_context_injection(context_summary)
+        if context_injection:
+            effective_prompt = system_prompt + context_injection
     
-    # Keep only the last few turns to limit prompt growth (latency).
-    # Increased from 3 to 6 for better context retention.
-    history_slice = conversation_history[-6:] if conversation_history else []
+    turns = [{"role": "system", "content": effective_prompt}]
+    
+    # Sliding window for conversation history - 70B model can handle more context
+    history_slice = conversation_history[-MAX_HISTORY_TURNS:] if conversation_history else []
     included_turns = []
     last_role = None  # Track last role to prevent consecutive same-role turns
     for msg in history_slice:
@@ -693,18 +780,26 @@ async def stream_inference_with_audio(
 async def stream_inference_with_audio_and_history(
     audio_b64: str, 
     system_prompt: str,
-    conversation_history: list
+    conversation_history: list,
+    context_summary: dict = None
 ) -> AsyncGenerator[str, None]:
     """Stream inference with conversation history AND new audio with TRUE streaming."""
     audio_array, sr, audio_load_ms = _load_audio_16khz_mono_from_wav_b64(audio_b64)
     print(f"Audio loaded (with history): shape={audio_array.shape}, duration={len(audio_array)/sr:.2f}s, load_ms={audio_load_ms:.1f}")
     print(f"Conversation history: {len(conversation_history)} turns")
     
-    turns = [{"role": "system", "content": system_prompt}]
+    # Inject context summary into system prompt
+    effective_prompt = system_prompt
+    if context_summary:
+        context_injection = build_context_injection(context_summary)
+        if context_injection:
+            effective_prompt = system_prompt + context_injection
+            print(f"[context] Injected: {list(context_summary.keys())}")
     
-    # Keep only the last few turns to limit prompt growth (latency).
-    # Increased from 3 to 6 for better context retention.
-    history_slice = conversation_history[-6:] if conversation_history else []
+    turns = [{"role": "system", "content": effective_prompt}]
+    
+    # Sliding window for conversation history - 70B model can handle more context
+    history_slice = conversation_history[-MAX_HISTORY_TURNS:] if conversation_history else []
     included_turns = []
     last_role = None  # Track last role to prevent consecutive same-role turns
     for msg in history_slice:
@@ -1008,6 +1103,7 @@ async def realtime_endpoint(websocket: WebSocket):
     pending_tool_calls = {}
     conversation_history = []
     session_id = str(uuid.uuid4())
+    context_summary = {}  # Persistent facts extracted from tool results
     
     default_prompt = """You are a helpful voice assistant.
 Respond naturally to what the user says.
@@ -1162,6 +1258,9 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             "content": tool_result_text
                         })
                         del pending_tool_calls[tool_call_id]
+                        
+                        # Extract important context from tool result
+                        extract_context_from_tool_result(tool_name, tool_result_text, context_summary)
                     
                     await websocket.send_json({"type": "processing", "status": "new_stage"})
                     
@@ -1170,7 +1269,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     sent_text = ""
                     tool_call_found = None
                     
-                    async for chunk in stream_inference_with_history(system_prompt, conversation_history):
+                    async for chunk in stream_inference_with_history(system_prompt, conversation_history, context_summary):
                         clean_chunk = strip_thinking(chunk)
                         if not clean_chunk:
                             continue
@@ -1243,13 +1342,16 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             "content": result
                         })
                         del pending_tool_calls[tool_call_id]
+                        
+                        # Extract important context from tool result
+                        extract_context_from_tool_result(tool_name, result, context_summary)
                     
                     # Generate response after tool result (text-only)
                     full_response = ""
                     sent_text = ""
                     tool_call_found = None
                     
-                    async for chunk in stream_inference_with_history(system_prompt, conversation_history):
+                    async for chunk in stream_inference_with_history(system_prompt, conversation_history, context_summary):
                         clean_chunk = strip_thinking(chunk)
                         if not clean_chunk:
                             continue
@@ -1365,7 +1467,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     
                     # Choose generator based on history
                     generator = (
-                        stream_inference_with_audio_and_history(audio_b64, system_prompt, conversation_history)
+                        stream_inference_with_audio_and_history(audio_b64, system_prompt, conversation_history, context_summary)
                         if len(conversation_history) > 1
                         else stream_inference_with_audio(audio_b64, system_prompt)
                     )

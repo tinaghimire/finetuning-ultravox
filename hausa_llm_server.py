@@ -39,7 +39,7 @@ from starlette.websockets import WebSocketState
 import uvicorn
 
 # Model configuration (overridable via environment)
-MODEL_NAME = os.environ.get("MODEL_NAME", "fixie-ai/ultravox-v0_5_llama-3_3-70b")
+MODEL_NAME = os.environ.get("MODEL_NAME", "fixie-ai/ultravox-v0_6_llama-3_3-70b")
 # Client-facing model id for APIs that expect MULTIMODAL_LLM_MODEL; must match loaded MODEL_NAME in normal setups.
 MULTIMODAL_LLM_MODEL = os.environ.get("MULTIMODAL_LLM_MODEL", MODEL_NAME)
 N_GPU = int(os.environ.get("N_GPU", "4"))

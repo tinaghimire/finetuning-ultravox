@@ -9,14 +9,16 @@ metadata:
 data:
   HOST: "0.0.0.0"
   PORT: "8000"
-  MODEL_NAME: "fixie-ai/ultravox-v0_6-qwen-3-32b"
-  N_GPU: "4"
+  MODEL_NAME: "fixie-ai/ultravox-v0_6_llama-3_3-70b"
+  N_GPU: "2"
   WHISPER_MODEL: "large-v3"
   HF_HOME: "/app/model_cache"
   TRANSFORMERS_CACHE: "/app/model_cache"
   HF_TOKEN: "REDACTED_HF_TOKEN"
   HUGGING_FACE_HUB_TOKEN: "REDACTED_HF_TOKEN"
-  # KV cache: 8192 needs ~0.62 GiB; with 2 GPUs try 1024 (fall back to 512 if still OOM).
-  MAX_MODEL_LEN: "8192"
-  # Use more GPU memory for vLLM (default 0.90; 0.70 was too conservative and left almost no KV cache)
+  # Llama 70B on 2x H100 80GB - 16K context optimal
+  MAX_MODEL_LEN: "16384"
+  # Use more GPU memory for vLLM
   GPU_MEMORY_UTILIZATION: "0.90"
+  # History turns for context summarization
+  MAX_HISTORY_TURNS: "12"

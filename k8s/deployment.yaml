@@ -45,13 +45,13 @@ spec:
 
           resources:
             requests:
-              memory: "48Gi"
+              memory: "160Gi"
               cpu: "8"
-              nvidia.com/gpu: "4"
+              nvidia.com/gpu: "2"
             limits:
-              memory: "64Gi"
+              memory: "180Gi"
               cpu: "16"
-              nvidia.com/gpu: "4"
+              nvidia.com/gpu: "2"
 
           startupProbe:
             httpGet:

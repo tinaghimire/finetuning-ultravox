@@ -294,7 +294,38 @@ async def init_models():
         except Exception as warmup_error:
             print(f"[{time.time()-start:.1f}s] LLM warmup skipped (non-fatal): {warmup_error}")
 
+    async def warmup_audio_generation() -> None:
+        """
+        Warm up the multimodal audio path using a local WAV file.
+
+        This preloads code paths used by realtime audio requests so the first
+        customer audio turn is less likely to pay one-time initialization cost.
+        The warmup is best-effort and non-fatal.
+        """
+        try:
+            hello_wav_path = os.path.join(os.path.dirname(__file__), "hello.wav")
+            if not os.path.exists(hello_wav_path):
+                print(f"[{time.time()-start:.1f}s] Audio warmup skipped: hello.wav not found")
+                return
+
+            with open(hello_wav_path, "rb") as audio_file:
+                hello_audio_b64 = base64.b64encode(audio_file.read()).decode("utf-8")
+
+            warmup_prompt = "You are a concise assistant. Reply in one short sentence."
+            first_chunk = ""
+            async for chunk in stream_inference_with_audio(hello_audio_b64, warmup_prompt):
+                if chunk:
+                    first_chunk = chunk
+                    break
+            print(
+                f"[{time.time()-start:.1f}s] Audio warmup complete"
+                f"{': ' + first_chunk[:40] if first_chunk else ''}"
+            )
+        except Exception as warmup_error:
+            print(f"[{time.time()-start:.1f}s] Audio warmup skipped (non-fatal): {warmup_error}")
+
     await warmup_first_generation()
+    await warmup_audio_generation()
     
     print(f"[{time.time()-start:.1f}s] Loading Whisper model: {WHISPER_MODEL}...")
     whisper = WhisperModel(
@@ -421,6 +452,45 @@ def parse_tool_call(text):
     2. {"tool_call": {"name": "...", ...}}
     3. Raw JSON with name + args/arguments
     """
+    def _normalize_tool_payload(payload):
+        """
+        Normalize different tool-call payload shapes to:
+        {"name": <tool_name>, "arguments": <dict>}
+        """
+        if not isinstance(payload, dict):
+            return None
+
+        # Common direct shape: {"name": "...", "args"/"arguments": {...}}
+        if "name" in payload:
+            tool_name = payload.get("name")
+            tool_args = payload.get("args") or payload.get("arguments") or payload.get("parameters") or {}
+            if tool_name:
+                return {
+                    "name": tool_name,
+                    "arguments": tool_args if isinstance(tool_args, dict) else {}
+                }
+
+        # Alternate direct shape: {"tool": "tool_name", "args": {...}}
+        if isinstance(payload.get("tool"), str):
+            tool_name = payload.get("tool")
+            tool_args = payload.get("args") or payload.get("arguments") or payload.get("parameters") or {}
+            return {
+                "name": tool_name,
+                "arguments": tool_args if isinstance(tool_args, dict) else {}
+            }
+
+        # Nested shape: {"tool": {"name": "...", "args"/"arguments": {...}}}
+        nested_tool = payload.get("tool")
+        if isinstance(nested_tool, dict):
+            return _normalize_tool_payload(nested_tool)
+
+        # Nested shape: {"tool_call": {"name": "...", ...}} or {"tool_call":{"tool":{...}}}
+        nested_call = payload.get("tool_call")
+        if isinstance(nested_call, dict):
+            return _normalize_tool_payload(nested_call)
+
+        return None
+
     # Strategy 1: <tool>...</tool> format with GREEDY match for nested JSON
     # Use greedy .* to capture entire JSON including nested braces
     tool_tag_pattern = r'<tool>\s*(\{.*\})\s*</tool>'
@@ -428,14 +498,10 @@ def parse_tool_call(text):
     if match:
         try:
             parsed = json.loads(match.group(1))
-            tool_name = parsed.get("name")
-            tool_args = parsed.get("args") or parsed.get("arguments") or parsed.get("parameters") or {}
-            if tool_name:
-                print(f"[tool_parse] Strategy 1 success: {tool_name} with args {tool_args}")
-                return {
-                    "name": tool_name,
-                    "arguments": tool_args if isinstance(tool_args, dict) else {}
-                }
+            normalized = _normalize_tool_payload(parsed)
+            if normalized:
+                print(f"[tool_parse] Strategy 1 success: {normalized['name']} with args {normalized['arguments']}")
+                return normalized
         except json.JSONDecodeError as e:
             print(f"[tool_parse] Strategy 1 JSON decode failed: {e}, text: {match.group(1)[:100]}")
     
@@ -460,14 +526,10 @@ def parse_tool_call(text):
     for candidate in json_candidates:
         try:
             parsed = json.loads(candidate)
-            if isinstance(parsed, dict) and ("name" in parsed or "tool" in parsed):
-                tool_name = parsed.get("name") or parsed.get("tool")
-                tool_args = parsed.get("args") or parsed.get("arguments") or parsed.get("parameters") or {}
-                print(f"[tool_parse] Strategy 3 success: {tool_name}")
-                return {
-                    "name": tool_name,
-                    "arguments": tool_args if isinstance(tool_args, dict) else {}
-                }
+            normalized = _normalize_tool_payload(parsed)
+            if normalized:
+                print(f"[tool_parse] Strategy 3 success: {normalized['name']}")
+                return normalized
         except json.JSONDecodeError:
             continue
     

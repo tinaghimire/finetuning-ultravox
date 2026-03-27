@@ -454,23 +454,43 @@ def parse_tool_call(text):
         except json.JSONDecodeError as e:
             print(f"[tool_parse] Strategy 2 JSON decode failed: {e}")
     
-    # Strategy 3: Look for any complete JSON object with "name" field
+    # Strategy 3: Look for any complete JSON object with "name" or "tool" field
     # Find all potential JSON objects
     json_candidates = re.findall(r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)?\}', text)
     for candidate in json_candidates:
         try:
             parsed = json.loads(candidate)
-            if isinstance(parsed, dict) and "name" in parsed:
+            if isinstance(parsed, dict) and ("name" in parsed or "tool" in parsed):
+                tool_name = parsed.get("name") or parsed.get("tool")
                 tool_args = parsed.get("args") or parsed.get("arguments") or parsed.get("parameters") or {}
-                print(f"[tool_parse] Strategy 3 success: {parsed.get('name')}")
+                print(f"[tool_parse] Strategy 3 success: {tool_name}")
                 return {
-                    "name": parsed.get("name"),
+                    "name": tool_name,
                     "arguments": tool_args if isinstance(tool_args, dict) else {}
                 }
         except json.JSONDecodeError:
             continue
     
     return None
+
+
+def find_tool_payload_start(full_response: str) -> int:
+    """
+    Find where a tool payload starts in a streamed response.
+
+    Supports:
+    - <tool>...</tool>
+    - raw JSON payloads with "name"/"tool"/"tool_call" markers
+    Returns -1 if no likely tool payload is found.
+    """
+    tool_tag_start = full_response.find('<tool')
+    if tool_tag_start >= 0:
+        return tool_tag_start
+
+    marker_match = re.search(r'"(name|tool|tool_call)"\s*:', full_response)
+    if not marker_match:
+        return -1
+    return full_response.rfind('{', 0, marker_match.start())
 
 
 def validate_tool_call(tool_call, available_tools):
@@ -916,7 +936,7 @@ async def stream_inference_with_audio_and_history(
                     yield clean_delta
                 prev_text = current_text
     
-    print(f"Generation with history complete: '{prev_text[:100]}...'")
+    print(f"Generation with history complete: '{prev_text}...'")
 
 
 async def generate_text_completion_from_turns(
@@ -1348,7 +1368,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         full_response += clean_chunk
                         
                         # Check for tool call on accumulated text
-                        if '<tool>' in full_response or '"name"' in full_response:
+                        if '<tool' in full_response or '"name"' in full_response or '"tool"' in full_response or '"tool_call"' in full_response:
                             tool_call = parse_tool_call(full_response)
                             if tool_call:
                                 is_valid, error = validate_tool_call(tool_call, tools)
@@ -1357,8 +1377,8 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                     print(f"[tool] Found valid tool call after stage change: {tool_call}")
                                     break
                         
-                        # Stream text to client, holding back potential tool tags
-                        tool_start = full_response.find('<tool')
+                        # Stream text to client, holding back potential tool payload
+                        tool_start = find_tool_payload_start(full_response)
                         safe_to_send = full_response[:tool_start] if tool_start >= 0 else full_response
                         
                         if len(safe_to_send) > len(sent_text):
@@ -1449,7 +1469,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         full_response += clean_chunk
                         
                         # Check for tool call on accumulated text
-                        if '<tool>' in full_response or '"name"' in full_response:
+                        if '<tool' in full_response or '"name"' in full_response or '"tool"' in full_response or '"tool_call"' in full_response:
                             tool_call = parse_tool_call(full_response)
                             if tool_call:
                                 is_valid, error = validate_tool_call(tool_call, tools)
@@ -1458,8 +1478,8 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                     print(f"[tool] Found valid tool call after tool result: {tool_call}")
                                     break
                         
-                        # Stream text to client, holding back potential tool tags
-                        tool_start = full_response.find('<tool')
+                        # Stream text to client, holding back potential tool payload
+                        tool_start = find_tool_payload_start(full_response)
                         safe_to_send = full_response[:tool_start] if tool_start >= 0 else full_response
                         
                         if len(safe_to_send) > len(sent_text):
@@ -1587,7 +1607,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         
                         # Check for tool call on ACCUMULATED text (not just chunk)
                         # Only check if we see potential tool markers
-                        if '<tool>' in full_response or '"name"' in full_response:
+                        if '<tool' in full_response or '"name"' in full_response or '"tool"' in full_response or '"tool_call"' in full_response:
                             tool_call = parse_tool_call(full_response)
                             if tool_call:
                                 is_valid, error = validate_tool_call(tool_call, tools)
@@ -1599,13 +1619,8 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                     print(f"[tool] Invalid tool call: {error}")
                         
                         # Stream text to client, but hold back potential tool call text
-                        # If we see <tool, don't send anything after that point
-                        tool_start = full_response.find('<tool')
-                        if tool_start >= 0:
-                            # Only send text before the tool tag
-                            safe_to_send = full_response[:tool_start]
-                        else:
-                            safe_to_send = full_response
+                        tool_start = find_tool_payload_start(full_response)
+                        safe_to_send = full_response[:tool_start] if tool_start >= 0 else full_response
                         
                         # Send only new text (delta)
                         if len(safe_to_send) > len(sent_text):

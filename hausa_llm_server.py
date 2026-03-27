@@ -39,7 +39,7 @@ from starlette.websockets import WebSocketState
 import uvicorn
 
 # Model configuration (overridable via environment)
-MODEL_NAME = os.environ.get("MODEL_NAME", "fixie-ai/ultravox-v0_6_llama-3_3-70b")
+MODEL_NAME = os.environ.get("MODEL_NAME", "fixie-ai/ultravox-v0_6-llama-3_3-70b")
 # Client-facing model id for APIs that expect MULTIMODAL_LLM_MODEL; must match loaded MODEL_NAME in normal setups.
 MULTIMODAL_LLM_MODEL = os.environ.get("MULTIMODAL_LLM_MODEL", MODEL_NAME)
 N_GPU = int(os.environ.get("N_GPU", "4"))
@@ -367,17 +367,24 @@ def build_tool_prompt(tools_list):
 ## TOOLS
 You have access to tools. When you need to perform an action, use a tool.
 
-To call a tool, respond with EXACTLY this format on a single line:
-<tool>{{"name": "tool_name", "args": {{"param": "value"}}}}</tool>
+When you need to call a tool, output ONLY a single JSON object (no extra text before/after):
+{{"type": "tool_call", "name": "tool_name", "arguments": {{"param": "value"}}}}
+
+Rules for tool calls:
+- The output MUST be valid JSON.
+- "type" MUST be exactly "tool_call".
+- "name" must exactly match one of the available tools.
+- "arguments" must be a JSON object (use {{}} if the tool takes no parameters).
+- Use only parameters defined in the tool's schema; do not invent new fields.
 
 Available tools:
 {''.join(tool_docs)}
 
 IMPORTANT RULES:
-1. When you decide to use a tool, output ONLY the <tool>...</tool> line, nothing else.
-2. After I give you the tool result, continue the conversation naturally.
-3. Only call tools when the user's request requires it.
-4. If no tool is needed, just respond normally without any <tool> tags.
+1. Only call tools when the user's request requires it.
+2. After I give you the tool result, continue the conversation normally (do not repeat the JSON tool call).
+3. If no tool is needed, respond normally (plain text; do NOT output JSON).
+4. If the tool result is an error or empty, reply in plain text: briefly acknowledge the issue and help the user (do not output only JSON or stay silent).
 """
 
 
@@ -386,10 +393,98 @@ def parse_tool_call(text):
     Parse tool call from LLM response.
     
     Handles multiple formats the LLM might output:
-    1. <tool>{"name": "...", "args": {...}}</tool>
-    2. {"tool_call": {"name": "...", ...}}
-    3. Raw JSON with name + args/arguments
+    1. {"type":"tool_call","name":"...","arguments":{...}}
+    2. <tool>{"name": "...", "args": {...}}</tool>  (legacy)
+    3. {"tool_call": {"name": "...", ...}}          (legacy)
+    4. Raw JSON with name + args/arguments          (legacy)
     """
+    if not text:
+        return None
+
+    def _extract_balanced_json_object(source: str, open_brace_index: int) -> str:
+        """
+        Extract a balanced JSON object substring starting at '{'.
+
+        This is used to safely recover a tool-call JSON object from mixed text during streaming.
+        It performs a brace-counting scan while respecting JSON string escaping rules.
+        Returns the JSON substring (including braces) or "" if not found/invalid.
+        """
+        if (
+            open_brace_index < 0
+            or open_brace_index >= len(source)
+            or source[open_brace_index] != "{"
+        ):
+            return ""
+
+        depth = 0
+        in_string = False
+        escape = False
+        for i in range(open_brace_index, len(source)):
+            ch = source[i]
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                continue
+
+            if ch == '"':
+                in_string = True
+                continue
+
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return source[open_brace_index : i + 1]
+                if depth < 0:
+                    return ""
+        return ""
+
+    def _find_tool_call_json_in_text(source: str) -> str:
+        """
+        Find and extract a JSON object that contains: "type": "tool_call"
+        even if it's embedded in surrounding text.
+        """
+        m = re.search(r'"type"\s*:\s*"tool_call"', source)
+        if not m:
+            return ""
+        brace_index = source.rfind("{", 0, m.start())
+        if brace_index < 0:
+            return ""
+        return _extract_balanced_json_object(source, brace_index)
+
+    # Strategy 0 (preferred): JSON envelope {"type":"tool_call", ...}
+    # Allow surrounding whitespace, and tolerate code fences if a model emits them.
+    candidate = text.strip()
+    if candidate.startswith("```"):
+        # Strip a single fenced block if present.
+        # e.g. ```json\n{...}\n```
+        candidate = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", candidate)
+        candidate = re.sub(r"\s*```$", "", candidate).strip()
+    for candidate_json in (candidate, _find_tool_call_json_in_text(text)):
+        if not candidate_json:
+            continue
+        try:
+            parsed0 = json.loads(candidate_json)
+            if isinstance(parsed0, dict):
+                if parsed0.get("type") == "tool_call" and parsed0.get("name"):
+                    tool_args = (
+                        parsed0.get("arguments")
+                        or parsed0.get("args")
+                        or parsed0.get("parameters")
+                        or {}
+                    )
+                    return {
+                        "name": parsed0.get("name"),
+                        "arguments": tool_args if isinstance(tool_args, dict) else {},
+                    }
+        except json.JSONDecodeError:
+            continue
+
     # Strategy 1: <tool>...</tool> format with GREEDY match for nested JSON
     # Use greedy .* to capture entire JSON including nested braces
     tool_tag_pattern = r'<tool>\s*(\{.*\})\s*</tool>'
@@ -430,6 +525,8 @@ def parse_tool_call(text):
         try:
             parsed = json.loads(candidate)
             if isinstance(parsed, dict) and "name" in parsed:
+                if parsed.get("type") and parsed.get("type") != "tool_call":
+                    continue
                 tool_args = parsed.get("args") or parsed.get("arguments") or parsed.get("parameters") or {}
                 print(f"[tool_parse] Strategy 3 success: {parsed.get('name')}")
                 return {
@@ -443,7 +540,12 @@ def parse_tool_call(text):
 
 
 def validate_tool_call(tool_call, available_tools):
-    """Validate that a tool call is valid against available tools."""
+    """
+    Validate that a tool call is valid against available tools.
+
+    This server does not execute tools; it only forwards validated calls to the client.
+    We still validate shape and required/allowed parameters to reduce tool-call failures.
+    """
     if not tool_call or not tool_call.get("name"):
         return False, "No tool name provided"
     
@@ -453,9 +555,55 @@ def validate_tool_call(tool_call, available_tools):
     if not tool_def:
         print(f"Tool validation failed: '{tool_name}' not in available tools")
         return False, f"Unknown tool: {tool_name}"
+
+    args = tool_call.get("arguments", {})
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        return False, "Tool arguments must be an object"
+
+    schema = tool_def.get("parameters") or {}
+    properties = (schema.get("properties") or {}) if isinstance(schema, dict) else {}
+    required = schema.get("required") or []
+    if not isinstance(required, list):
+        required = []
+
+    # Required fields present?
+    missing = [k for k in required if k not in args]
+    if missing:
+        return False, f"Missing required arguments: {missing}"
+
+    # Disallow unknown args if the schema defines properties.
+    if properties:
+        unknown = [k for k in args.keys() if k not in properties]
+        if unknown:
+            return False, f"Unknown arguments for tool '{tool_name}': {unknown}"
     
     print(f"Tool call validated: {tool_name}")
     return True, None
+
+
+def build_fallback_tool_followup_text(tool_succeeded: bool) -> str:
+    """
+    Build a user-visible assistant message when the model streams no usable text
+    after a tool result (e.g. empty generation, output held back as invalid tool JSON).
+
+    This keeps the realtime session from ending silently after ``tool_result``.
+
+    Args:
+        tool_succeeded: Whether the client's tool execution reported success.
+
+    Returns:
+        A complete sentence or two suitable for TTS/display.
+    """
+    if not tool_succeeded:
+        return (
+            "I could not get that information from the service just now. "
+            "Please try again in a moment, or ask in a different way."
+        )
+    return (
+        "I could not finish that reply. Please say that again or ask another question."
+    )
 
 
 def clean_response(text):
@@ -1233,9 +1381,47 @@ If you cannot understand the audio, ask the user to repeat themselves."""
             
             elif msg_type == "tool_result":
                 tool_call_id = message.get("tool_call_id")
+                # Tool execution happens client-side; we accept either a plain "result"
+                # or an error payload. Keep this flexible for different tool runners.
                 result = message.get("result", "")
+                tool_error = message.get("error") or message.get("detail") or message.get("message")
+                ok = message.get("ok")
+                if ok is None:
+                    ok = tool_error is None
                 response_type = message.get("response_type", "")
                 stage_config = message.get("stage_config")
+
+                if not tool_call_id:
+                    await safe_send_json(websocket, {
+                        "type": "error",
+                        "message": "tool_result missing tool_call_id"
+                    })
+                    continue
+
+                if tool_call_id not in pending_tool_calls:
+                    # Don't crash; clients can reconnect or resend.
+                    await safe_send_json(websocket, {
+                        "type": "error",
+                        "message": f"Unexpected tool_result: unknown tool_call_id {tool_call_id}"
+                    })
+                    continue
+
+                # Notify client explicitly about tool success/failure.
+                # This is useful for UI state and debugging even though we always generate a follow-up response.
+                tool_name_for_status = pending_tool_calls.get(tool_call_id)
+                if not ok:
+                    await safe_send_json(websocket, {
+                        "type": "tool_error",
+                        "tool_call_id": tool_call_id,
+                        "tool_name": tool_name_for_status,
+                        "message": str(tool_error or result or "unknown_error"),
+                    })
+                else:
+                    await safe_send_json(websocket, {
+                        "type": "tool_ok",
+                        "tool_call_id": tool_call_id,
+                        "tool_name": tool_name_for_status,
+                    })
                 
                 if response_type == "new-stage" and stage_config:
                     print(f"Stage change triggered by tool result")
@@ -1248,7 +1434,13 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         "tools_count": len(tools),
                     })
                     
-                    tool_result_text = stage_config.get("toolResultText", result or "OK")
+                    if ok:
+                        tool_result_text = stage_config.get("toolResultText", result or "OK")
+                    else:
+                        tool_result_text = stage_config.get(
+                            "toolResultText",
+                            f"Tool error: {tool_error or 'unknown_error'}"
+                        )
                     
                     if tool_call_id in pending_tool_calls:
                         tool_name = pending_tool_calls[tool_call_id]
@@ -1276,8 +1468,10 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         
                         full_response += clean_chunk
                         
-                        # Check for tool call on accumulated text
-                        if '<tool>' in full_response or '"name"' in full_response:
+                        # Check for tool call on accumulated text.
+                        # Preferred format is a JSON envelope: {"type":"tool_call", ...}
+                        # (We also keep legacy detection for <tool> tags.)
+                        if ('"type"' in full_response and 'tool_call' in full_response) or '<tool>' in full_response:
                             tool_call = parse_tool_call(full_response)
                             if tool_call:
                                 is_valid, error = validate_tool_call(tool_call, tools)
@@ -1286,9 +1480,18 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                     print(f"[tool] Found valid tool call after stage change: {tool_call}")
                                     break
                         
-                        # Stream text to client, holding back potential tool tags
-                        tool_start = full_response.find('<tool')
-                        safe_to_send = full_response[:tool_start] if tool_start >= 0 else full_response
+                        # Stream text to client, holding back potential tool calls (JSON or legacy tags).
+                        # This prevents leaking a partial tool payload to the user during streaming.
+                        tool_start = full_response.find("<tool")  # legacy delimiter
+                        if tool_start < 0:
+                            m = re.search(r'"type"\s*:\s*"tool_call"', full_response)
+                            if m:
+                                tool_start = full_response.rfind("{", 0, m.start())
+                        safe_to_send = (
+                            full_response[:tool_start]
+                            if tool_start is not None and tool_start >= 0
+                            else full_response
+                        )
                         
                         if len(safe_to_send) > len(sent_text):
                             delta = safe_to_send[len(sent_text):]
@@ -1322,16 +1525,29 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                 "arguments": tool_call_found.get("arguments", {})
                             }
                         })
-                    elif sent_text:
-                        append_history(conversation_history, {
-                            "role": "assistant",
-                            "content": sent_text
-                        })
-                        await safe_send_json(websocket, {
-                            "type": "response",
-                            "text": "",
-                            "is_final": True
-                        })
+                    else:
+                        stripped = (sent_text or "").strip()
+                        if not stripped:
+                            assistant_content = build_fallback_tool_followup_text(ok)
+                            append_history(conversation_history, {
+                                "role": "assistant",
+                                "content": assistant_content
+                            })
+                            await safe_send_json(websocket, {
+                                "type": "response",
+                                "text": assistant_content,
+                                "is_final": True
+                            })
+                        else:
+                            append_history(conversation_history, {
+                                "role": "assistant",
+                                "content": sent_text
+                            })
+                            await safe_send_json(websocket, {
+                                "type": "response",
+                                "text": "",
+                                "is_final": True
+                            })
                 else:
                     # Normal tool result (no stage change)
                     if tool_call_id in pending_tool_calls:
@@ -1339,7 +1555,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         append_history(conversation_history, {
                             "role": "tool",
                             "name": tool_name,
-                            "content": result
+                            "content": result if ok else f"Tool error: {tool_error or result or 'unknown_error'}"
                         })
                         del pending_tool_calls[tool_call_id]
                         
@@ -1358,8 +1574,8 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         
                         full_response += clean_chunk
                         
-                        # Check for tool call on accumulated text
-                        if '<tool>' in full_response or '"name"' in full_response:
+                        # Check for tool call on accumulated text.
+                        if ('"type"' in full_response and 'tool_call' in full_response) or '<tool>' in full_response:
                             tool_call = parse_tool_call(full_response)
                             if tool_call:
                                 is_valid, error = validate_tool_call(tool_call, tools)
@@ -1368,9 +1584,17 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                     print(f"[tool] Found valid tool call after tool result: {tool_call}")
                                     break
                         
-                        # Stream text to client, holding back potential tool tags
-                        tool_start = full_response.find('<tool')
-                        safe_to_send = full_response[:tool_start] if tool_start >= 0 else full_response
+                        # Stream text to client, holding back potential tool calls (JSON or legacy tags).
+                        tool_start = full_response.find("<tool")  # legacy delimiter
+                        if tool_start < 0:
+                            m = re.search(r'"type"\s*:\s*"tool_call"', full_response)
+                            if m:
+                                tool_start = full_response.rfind("{", 0, m.start())
+                        safe_to_send = (
+                            full_response[:tool_start]
+                            if tool_start is not None and tool_start >= 0
+                            else full_response
+                        )
                         
                         if len(safe_to_send) > len(sent_text):
                             delta = safe_to_send[len(sent_text):]
@@ -1404,16 +1628,29 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                 "arguments": tool_call_found.get("arguments", {})
                             }
                         })
-                    elif sent_text:
-                        append_history(conversation_history, {
-                            "role": "assistant",
-                            "content": sent_text
-                        })
-                        await safe_send_json(websocket, {
-                            "type": "response",
-                            "text": "",
-                            "is_final": True
-                        })
+                    else:
+                        stripped = (sent_text or "").strip()
+                        if not stripped:
+                            assistant_content = build_fallback_tool_followup_text(ok)
+                            append_history(conversation_history, {
+                                "role": "assistant",
+                                "content": assistant_content
+                            })
+                            await safe_send_json(websocket, {
+                                "type": "response",
+                                "text": assistant_content,
+                                "is_final": True
+                            })
+                        else:
+                            append_history(conversation_history, {
+                                "role": "assistant",
+                                "content": sent_text
+                            })
+                            await safe_send_json(websocket, {
+                                "type": "response",
+                                "text": "",
+                                "is_final": True
+                            })
             
             elif msg_type == "audio":
                 audio_data = message.get("data", "")
@@ -1480,9 +1717,9 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         
                         full_response += clean_chunk
                         
-                        # Check for tool call on ACCUMULATED text (not just chunk)
-                        # Only check if we see potential tool markers
-                        if '<tool>' in full_response or '"name"' in full_response:
+                        # Check for tool call on ACCUMULATED text (not just chunk).
+                        # Only check if we see potential tool markers.
+                        if ('"type"' in full_response and 'tool_call' in full_response) or '<tool>' in full_response:
                             tool_call = parse_tool_call(full_response)
                             if tool_call:
                                 is_valid, error = validate_tool_call(tool_call, tools)
@@ -1493,14 +1730,17 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                 else:
                                     print(f"[tool] Invalid tool call: {error}")
                         
-                        # Stream text to client, but hold back potential tool call text
-                        # If we see <tool, don't send anything after that point
-                        tool_start = full_response.find('<tool')
-                        if tool_start >= 0:
-                            # Only send text before the tool tag
-                            safe_to_send = full_response[:tool_start]
-                        else:
-                            safe_to_send = full_response
+                        # Stream text to client, but hold back potential tool calls (JSON or legacy tags).
+                        tool_start = full_response.find("<tool")  # legacy delimiter
+                        if tool_start < 0:
+                            m = re.search(r'"type"\s*:\s*"tool_call"', full_response)
+                            if m:
+                                tool_start = full_response.rfind("{", 0, m.start())
+                        safe_to_send = (
+                            full_response[:tool_start]
+                            if tool_start is not None and tool_start >= 0
+                            else full_response
+                        )
                         
                         # Send only new text (delta)
                         if len(safe_to_send) > len(sent_text):

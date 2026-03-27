@@ -367,36 +367,34 @@ def build_tool_prompt(tools_list):
 ## TOOLS
 You have access to tools. When you need to perform an action, use a tool.
 
-When you need to call a tool, output ONLY a single JSON object (no extra text before/after):
-{{"type": "tool_call", "name": "tool_name", "arguments": {{"param": "value"}}}}
+To call a tool, respond with EXACTLY this format on a single line:
+<tool>{{"name": "tool_name", "args": {{"param": "value"}}}}</tool>
 
-Rules for tool calls:
-- The output MUST be valid JSON.
-- "type" MUST be exactly "tool_call".
-- "name" must exactly match one of the available tools.
-- "arguments" must be a JSON object (use {{}} if the tool takes no parameters).
-- Use only parameters defined in the tool's schema; do not invent new fields.
+You may use "arguments" instead of "args" if you prefer.
 
 Available tools:
 {''.join(tool_docs)}
 
 IMPORTANT RULES:
-1. Only call tools when the user's request requires it.
-2. After I give you the tool result, continue the conversation normally (do not repeat the JSON tool call).
-3. If no tool is needed, respond normally (plain text; do NOT output JSON).
-4. If the tool result is an error or empty, reply in plain text: briefly acknowledge the issue and help the user (do not output only JSON or stay silent).
+1. When you decide to use a tool, output ONLY the <tool>...</tool> line, nothing else.
+2. After I give you the tool result, continue the conversation naturally.
+3. Only call tools when the user's request requires it.
+4. If no tool is needed, just respond normally without any <tool> tags.
+5. If the tool result is an error or empty, reply in plain text: briefly acknowledge the issue and help the user (do not output only tags or stay silent).
 """
 
 
 def parse_tool_call(text):
     """
     Parse tool call from LLM response.
-    
-    Handles multiple formats the LLM might output:
-    1. {"type":"tool_call","name":"...","arguments":{...}}
-    2. <tool>{"name": "...", "args": {...}}</tool>  (legacy)
-    3. {"tool_call": {"name": "...", ...}}          (legacy)
-    4. Raw JSON with name + args/arguments          (legacy)
+
+    Preferred format:
+    1. <tool>{"name": "...", "args": {...}}</tool>
+
+    Fallbacks (older clients / models):
+    2. {"type":"tool_call","name":"...","arguments":{...}}
+    3. {"tool_call": {"name": "...", ...}}
+    4. Raw JSON object with "name" + args/arguments
     """
     if not text:
         return None
@@ -405,9 +403,7 @@ def parse_tool_call(text):
         """
         Extract a balanced JSON object substring starting at '{'.
 
-        This is used to safely recover a tool-call JSON object from mixed text during streaming.
-        It performs a brace-counting scan while respecting JSON string escaping rules.
-        Returns the JSON substring (including braces) or "" if not found/invalid.
+        Used for optional JSON-envelope fallback when embedded in mixed text.
         """
         if (
             open_brace_index < 0
@@ -445,10 +441,7 @@ def parse_tool_call(text):
         return ""
 
     def _find_tool_call_json_in_text(source: str) -> str:
-        """
-        Find and extract a JSON object that contains: "type": "tool_call"
-        even if it's embedded in surrounding text.
-        """
+        """Find JSON object containing \"type\": \"tool_call\" (fallback)."""
         m = re.search(r'"type"\s*:\s*"tool_call"', source)
         if not m:
             return ""
@@ -457,12 +450,26 @@ def parse_tool_call(text):
             return ""
         return _extract_balanced_json_object(source, brace_index)
 
-    # Strategy 0 (preferred): JSON envelope {"type":"tool_call", ...}
-    # Allow surrounding whitespace, and tolerate code fences if a model emits them.
+    # Strategy 1 (preferred): <tool>...</tool> with greedy inner JSON
+    tool_tag_pattern = r'<tool>\s*(\{.*\})\s*</tool>'
+    match = re.search(tool_tag_pattern, text, re.DOTALL)
+    if match:
+        try:
+            parsed = json.loads(match.group(1))
+            tool_name = parsed.get("name")
+            tool_args = parsed.get("args") or parsed.get("arguments") or parsed.get("parameters") or {}
+            if tool_name:
+                print(f"[tool_parse] <tool> success: {tool_name} with args {tool_args}")
+                return {
+                    "name": tool_name,
+                    "arguments": tool_args if isinstance(tool_args, dict) else {}
+                }
+        except json.JSONDecodeError as e:
+            print(f"[tool_parse] <tool> JSON decode failed: {e}, text: {match.group(1)[:100]}")
+
+    # Strategy 2: JSON envelope {"type":"tool_call", ...} (optional backward compat)
     candidate = text.strip()
     if candidate.startswith("```"):
-        # Strip a single fenced block if present.
-        # e.g. ```json\n{...}\n```
         candidate = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", candidate)
         candidate = re.sub(r"\s*```$", "", candidate).strip()
     for candidate_json in (candidate, _find_tool_call_json_in_text(text)):
@@ -485,25 +492,7 @@ def parse_tool_call(text):
         except json.JSONDecodeError:
             continue
 
-    # Strategy 1: <tool>...</tool> format with GREEDY match for nested JSON
-    # Use greedy .* to capture entire JSON including nested braces
-    tool_tag_pattern = r'<tool>\s*(\{.*\})\s*</tool>'
-    match = re.search(tool_tag_pattern, text, re.DOTALL)
-    if match:
-        try:
-            parsed = json.loads(match.group(1))
-            tool_name = parsed.get("name")
-            tool_args = parsed.get("args") or parsed.get("arguments") or parsed.get("parameters") or {}
-            if tool_name:
-                print(f"[tool_parse] Strategy 1 success: {tool_name} with args {tool_args}")
-                return {
-                    "name": tool_name,
-                    "arguments": tool_args if isinstance(tool_args, dict) else {}
-                }
-        except json.JSONDecodeError as e:
-            print(f"[tool_parse] Strategy 1 JSON decode failed: {e}, text: {match.group(1)[:100]}")
-    
-    # Strategy 2: {"tool_call": ...} format (fallback)
+    # Strategy 3: {"tool_call": ...} format (fallback)
     old_pattern = r'\{"tool_call"\s*:\s*(\{[^{}]*(?:\{[^{}]*\}[^{}]*)?\})\}'
     match = re.search(old_pattern, text, re.DOTALL)
     if match:
@@ -1468,10 +1457,8 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         
                         full_response += clean_chunk
                         
-                        # Check for tool call on accumulated text.
-                        # Preferred format is a JSON envelope: {"type":"tool_call", ...}
-                        # (We also keep legacy detection for <tool> tags.)
-                        if ('"type"' in full_response and 'tool_call' in full_response) or '<tool>' in full_response:
+                        # Check for tool call on accumulated text (<tool>...</tool>).
+                        if '<tool' in full_response:
                             tool_call = parse_tool_call(full_response)
                             if tool_call:
                                 is_valid, error = validate_tool_call(tool_call, tools)
@@ -1480,13 +1467,8 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                     print(f"[tool] Found valid tool call after stage change: {tool_call}")
                                     break
                         
-                        # Stream text to client, holding back potential tool calls (JSON or legacy tags).
-                        # This prevents leaking a partial tool payload to the user during streaming.
-                        tool_start = full_response.find("<tool")  # legacy delimiter
-                        if tool_start < 0:
-                            m = re.search(r'"type"\s*:\s*"tool_call"', full_response)
-                            if m:
-                                tool_start = full_response.rfind("{", 0, m.start())
+                        # Stream text to client; hold back from <tool so partial tags don't leak.
+                        tool_start = full_response.find("<tool")
                         safe_to_send = (
                             full_response[:tool_start]
                             if tool_start is not None and tool_start >= 0
@@ -1574,8 +1556,8 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         
                         full_response += clean_chunk
                         
-                        # Check for tool call on accumulated text.
-                        if ('"type"' in full_response and 'tool_call' in full_response) or '<tool>' in full_response:
+                        # Check for tool call on accumulated text (<tool>...</tool>).
+                        if '<tool' in full_response:
                             tool_call = parse_tool_call(full_response)
                             if tool_call:
                                 is_valid, error = validate_tool_call(tool_call, tools)
@@ -1584,12 +1566,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                     print(f"[tool] Found valid tool call after tool result: {tool_call}")
                                     break
                         
-                        # Stream text to client, holding back potential tool calls (JSON or legacy tags).
-                        tool_start = full_response.find("<tool")  # legacy delimiter
-                        if tool_start < 0:
-                            m = re.search(r'"type"\s*:\s*"tool_call"', full_response)
-                            if m:
-                                tool_start = full_response.rfind("{", 0, m.start())
+                        tool_start = full_response.find("<tool")
                         safe_to_send = (
                             full_response[:tool_start]
                             if tool_start is not None and tool_start >= 0
@@ -1717,9 +1694,8 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         
                         full_response += clean_chunk
                         
-                        # Check for tool call on ACCUMULATED text (not just chunk).
-                        # Only check if we see potential tool markers.
-                        if ('"type"' in full_response and 'tool_call' in full_response) or '<tool>' in full_response:
+                        # Check for tool call on ACCUMULATED text (<tool>...</tool>).
+                        if '<tool' in full_response:
                             tool_call = parse_tool_call(full_response)
                             if tool_call:
                                 is_valid, error = validate_tool_call(tool_call, tools)
@@ -1730,12 +1706,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                 else:
                                     print(f"[tool] Invalid tool call: {error}")
                         
-                        # Stream text to client, but hold back potential tool calls (JSON or legacy tags).
-                        tool_start = full_response.find("<tool")  # legacy delimiter
-                        if tool_start < 0:
-                            m = re.search(r'"type"\s*:\s*"tool_call"', full_response)
-                            if m:
-                                tool_start = full_response.rfind("{", 0, m.start())
+                        tool_start = full_response.find("<tool")
                         safe_to_send = (
                             full_response[:tool_start]
                             if tool_start is not None and tool_start >= 0

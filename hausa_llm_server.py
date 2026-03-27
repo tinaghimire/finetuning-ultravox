@@ -1286,11 +1286,20 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                 tool_call_id = message.get("tool_call_id")
                 result = message.get("result", "")
                 tool_error = message.get("error") or message.get("detail") or message.get("message")
+                # Also support nested failure payloads, e.g.:
+                # {"type":"tool_result","result":{"error":"HTTP 404 ..."}}
+                if not tool_error and isinstance(result, dict):
+                    tool_error = (
+                        result.get("error")
+                        or result.get("detail")
+                        or result.get("message")
+                    )
                 ok = message.get("ok")
                 if ok is None:
                     ok = not bool(tool_error)
                 if result is None:
                     result = ""
+                result_text = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
                 response_type = message.get("response_type", "")
                 stage_config = message.get("stage_config")
 
@@ -1319,7 +1328,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         "type": "tool_error",
                         "tool_call_id": tool_call_id,
                         "tool_name": tool_name,
-                        "message": str(tool_error or result or "unknown_error"),
+                        "message": str(tool_error or result_text or "unknown_error"),
                     })
                 
                 if response_type == "new-stage" and stage_config:
@@ -1334,11 +1343,11 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     })
                     
                     if ok:
-                        tool_result_text = stage_config.get("toolResultText", result or "OK")
+                        tool_result_text = stage_config.get("toolResultText", result_text or "OK")
                     else:
                         tool_result_text = stage_config.get(
                             "toolResultText",
-                            f"Tool error: {tool_error or result or 'unknown_error'}"
+                            f"Tool error: {tool_error or result_text or 'unknown_error'}"
                         )
                     
                     if tool_call_id in pending_tool_calls:
@@ -1425,7 +1434,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         })
                     else:
                         fallback_text = (
-                            "Sorry, that action failed. Please try again."
+                            "Sorry, Can not process your request right now. Please try again later."
                             if not ok
                             else "Done."
                         )
@@ -1445,14 +1454,14 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         append_history(conversation_history, {
                             "role": "tool",
                             "name": tool_name,
-                            "content": result if ok else f"Tool error: {tool_error or result or 'unknown_error'}"
+                            "content": result_text if ok else f"Tool error: {tool_error or result_text or 'unknown_error'}"
                         })
                         del pending_tool_calls[tool_call_id]
                         
                         # Extract important context from tool result
                         extract_context_from_tool_result(
                             tool_name,
-                            result if ok else f"Tool error: {tool_error or result or 'unknown_error'}",
+                            result_text if ok else f"Tool error: {tool_error or result_text or 'unknown_error'}",
                             context_summary,
                         )
                     

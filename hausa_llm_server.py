@@ -1798,6 +1798,548 @@ If you cannot understand the audio, ask the user to repeat themselves."""
             pass
 
 
+async def run_non_streaming_turn(
+    generator: AsyncGenerator[str, None],
+    tools: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Aggregate model output from a streaming generator into one non-streaming turn.
+
+    This keeps the same tool-call behavior as the streaming endpoint:
+    - detect and validate tool calls from accumulated text
+    - suppress tool payload text from user-visible response
+    - return a single final assistant text when no valid tool call is emitted
+    """
+    full_response = ""
+    tool_call_found = None
+
+    async for chunk in generator:
+        clean_chunk = strip_thinking(chunk)
+        if not clean_chunk:
+            continue
+
+        full_response += clean_chunk
+
+        if '<tool' in full_response or '"name"' in full_response or '"tool"' in full_response or '"tool_call"' in full_response:
+            tool_call = parse_tool_call(full_response)
+            if tool_call:
+                is_valid, error = validate_tool_call(tool_call, tools)
+                if is_valid:
+                    tool_call_found = tool_call
+                    print(f"[tool] Found valid tool call in non-streaming response: {tool_call}")
+                    break
+                print(f"[tool] Invalid tool call in non-streaming response: {error}")
+
+    tool_start = find_tool_payload_start(full_response)
+    safe_text = full_response[:tool_start] if tool_start >= 0 else full_response
+
+    return {
+        "tool_call": tool_call_found,
+        "text": safe_text,
+        "raw_text": full_response,
+    }
+
+
+@app.websocket("/v1/realtime_non_streaming")
+async def realtime_non_streaming_endpoint(websocket: WebSocket):
+    """
+    WebSocket endpoint for real-time audio inference with tool calling support.
+
+    This endpoint mirrors `/v1/realtime` behavior and protocol, but assistant
+    responses are returned as a single non-streaming final message.
+    """
+    await websocket.accept()
+
+    audio_buffer = []
+    sample_rate = 16000
+    channels = 1
+    transcription_language = None
+    tools = []
+    pending_tool_calls = {}
+    conversation_history = []
+    session_id = str(uuid.uuid4())
+    context_summary = {}  # Persistent facts extracted from tool results
+
+    default_prompt = """You are a helpful voice assistant.
+Respond naturally to what the user says.
+If you cannot understand the audio, ask the user to repeat themselves."""
+
+    system_prompt = BASE_SYSTEM_INSTRUCTIONS + default_prompt
+
+    current_stage = {
+        "id": 0,
+        "system_prompt": system_prompt,
+        "tools": [],
+        "voice": None,
+        "language": None,
+    }
+
+    def apply_new_stage(stage_config):
+        """Apply a new stage configuration."""
+        nonlocal system_prompt, tools, transcription_language, current_stage
+
+        current_stage["id"] += 1
+        print(f"Transitioning to stage {current_stage['id']}")
+
+        if "systemPrompt" in stage_config:
+            agent_prompt = stage_config["systemPrompt"]
+            system_prompt = BASE_SYSTEM_INSTRUCTIONS + agent_prompt + build_tool_prompt(tools)
+            current_stage["system_prompt"] = system_prompt
+            current_stage["agent_prompt"] = agent_prompt
+            print(f"Stage {current_stage['id']}: Updated system prompt")
+
+        if "selectedTools" in stage_config or "tools" in stage_config:
+            new_tools = stage_config.get("selectedTools", stage_config.get("tools", []))
+            tools = new_tools
+            agent_prompt = current_stage.get("agent_prompt", default_prompt)
+            system_prompt = BASE_SYSTEM_INSTRUCTIONS + agent_prompt + build_tool_prompt(tools)
+            current_stage["tools"] = tools
+            print(f"Stage {current_stage['id']}: Updated tools ({len(tools)} tools)")
+
+        if "languageHint" in stage_config:
+            transcription_language = stage_config["languageHint"]
+            current_stage["language"] = transcription_language
+            print(f"Stage {current_stage['id']}: Updated language to {transcription_language}")
+
+        if "voice" in stage_config:
+            current_stage["voice"] = stage_config["voice"]
+            print(f"Stage {current_stage['id']}: Voice changed to {stage_config['voice']}")
+
+        if "initialMessages" in stage_config:
+            conversation_history.clear()
+            for msg in stage_config["initialMessages"]:
+                append_history(conversation_history, {
+                    "role": msg.get("role", "user").lower().replace("message_role_", ""),
+                    "content": msg.get("text", ""),
+                    "timestamp": msg.get("timestamp"),
+                })
+            print(f"Stage {current_stage['id']}: Reset history with {len(stage_config['initialMessages'])} messages")
+
+        return current_stage
+
+    try:
+        while True:
+            raw_message = await websocket.receive_text()
+            message = json.loads(raw_message)
+            msg_type = message.get("type")
+
+            if msg_type == "config":
+                sample_rate = message.get("sample_rate", 16000)
+                channels = message.get("channels", 1)
+                agent_prompt = message.get("system_prompt", default_prompt)
+                transcription_language = message.get("language")
+                tools = message.get("tools", [])
+
+                current_stage["agent_prompt"] = agent_prompt
+                system_prompt = BASE_SYSTEM_INSTRUCTIONS + agent_prompt + build_tool_prompt(tools)
+
+                print(f"Config received (non-streaming): {len(tools)} tools, language={transcription_language}")
+                if tools:
+                    print(f"Tools registered: {[t.get('name') for t in tools]}")
+
+                session_id = message.get("session_id") or message.get("call_id") or session_id
+                incoming_history_raw = message.get("conversation_history")
+                if incoming_history_raw is None and message.get("history") is not None:
+                    incoming_history_raw = message.get("history")
+
+                normalized_incoming_history: List[Dict[str, str]] = []
+                if isinstance(incoming_history_raw, list):
+                    for item in incoming_history_raw:
+                        if not isinstance(item, dict):
+                            continue
+                        role = str(item.get("role", "")).strip().lower()
+                        if role not in ("user", "assistant"):
+                            continue
+                        normalized_incoming_history.append({
+                            "role": role,
+                            "content": str(item.get("content", "")),
+                            "timestamp": normalize_iso_utc(item.get("timestamp")),
+                        })
+                normalized_incoming_history.sort(key=lambda entry: entry["timestamp"])
+                if normalized_incoming_history:
+                    conversation_history.clear()
+                    for entry in normalized_incoming_history:
+                        append_history(conversation_history, entry)
+
+                archived_payload = None
+                async with conversation_archive_lock:
+                    archived_payload = conversation_archive.get(session_id)
+
+                config_ack_payload = {
+                    "type": "config_ack",
+                    "tools_registered": len(tools),
+                    "session_id": session_id,
+                }
+                if normalized_incoming_history:
+                    config_ack_payload["saved_at"] = now_iso_utc()
+                    config_ack_payload["history_version"] = int(time.time() * 1000)
+                    config_ack_payload["conversation_history"] = normalized_incoming_history
+                    # Backward-compatible alias.
+                    config_ack_payload["history"] = normalized_incoming_history
+                elif archived_payload:
+                    config_ack_payload["saved_at"] = archived_payload.get("saved_at")
+                    config_ack_payload["history_version"] = archived_payload.get("history_version")
+                    if archived_payload.get("conversation_history"):
+                        config_ack_payload["conversation_history"] = archived_payload["conversation_history"]
+                        # Backward-compatible alias.
+                        config_ack_payload["history"] = archived_payload["conversation_history"]
+
+                await websocket.send_json(config_ack_payload)
+
+            elif msg_type == "tool_result":
+                tool_call_id = message.get("tool_call_id")
+                result = message.get("result", "")
+                tool_error = message.get("error") or message.get("detail") or message.get("message")
+                if not tool_error and isinstance(result, dict):
+                    tool_error = (
+                        result.get("error")
+                        or result.get("detail")
+                        or result.get("message")
+                    )
+                ok = message.get("ok")
+                if ok is None:
+                    ok = not bool(tool_error)
+                if result is None:
+                    result = ""
+                result_text = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
+                response_type = message.get("response_type", "")
+                stage_config = message.get("stage_config")
+
+                if not tool_call_id:
+                    await safe_send_json(websocket, {
+                        "type": "error",
+                        "message": "tool_result missing tool_call_id"
+                    })
+                    continue
+                if tool_call_id not in pending_tool_calls:
+                    await safe_send_json(websocket, {
+                        "type": "error",
+                        "message": f"Unexpected tool_result: unknown tool_call_id {tool_call_id}"
+                    })
+                    continue
+
+                tool_name = pending_tool_calls.get(tool_call_id)
+                if ok:
+                    await safe_send_json(websocket, {
+                        "type": "tool_ok",
+                        "tool_call_id": tool_call_id,
+                        "tool_name": tool_name,
+                    })
+                else:
+                    await safe_send_json(websocket, {
+                        "type": "tool_error",
+                        "tool_call_id": tool_call_id,
+                        "tool_name": tool_name,
+                        "message": str(tool_error or result_text or "unknown_error"),
+                    })
+
+                if response_type == "new-stage" and stage_config:
+                    print("Stage change triggered by tool result (non-streaming)")
+                    new_stage = apply_new_stage(stage_config)
+
+                    await websocket.send_json({
+                        "type": "stage_changed",
+                        "stage_id": new_stage["id"],
+                        "voice": new_stage.get("voice"),
+                        "tools_count": len(tools),
+                    })
+
+                    if ok:
+                        tool_result_text = stage_config.get("toolResultText", result_text or "OK")
+                    else:
+                        tool_result_text = stage_config.get(
+                            "toolResultText",
+                            f"Tool error: {tool_error or result_text or 'unknown_error'}"
+                        )
+
+                    if tool_call_id in pending_tool_calls:
+                        tool_name = pending_tool_calls[tool_call_id]
+                        append_history(conversation_history, {
+                            "role": "tool",
+                            "name": tool_name,
+                            "content": tool_result_text
+                        })
+                        del pending_tool_calls[tool_call_id]
+
+                        extract_context_from_tool_result(tool_name, tool_result_text, context_summary)
+
+                    await websocket.send_json({"type": "processing", "status": "new_stage"})
+
+                    inference_result = await run_non_streaming_turn(
+                        stream_inference_with_history(system_prompt, conversation_history, context_summary),
+                        tools,
+                    )
+
+                    if inference_result["tool_call"]:
+                        if inference_result["text"]:
+                            await safe_send_json(websocket, {
+                                "type": "response",
+                                "text": inference_result["text"],
+                                "is_final": False
+                            })
+                        call_id = str(uuid.uuid4())
+                        pending_tool_calls[call_id] = inference_result["tool_call"].get("name")
+                        append_history(conversation_history, {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "id": call_id,
+                                "function": {
+                                    "name": inference_result["tool_call"].get("name"),
+                                    "arguments": inference_result["tool_call"].get("arguments", {})
+                                }
+                            }]
+                        })
+                        await safe_send_json(websocket, {
+                            "type": "tool_call",
+                            "id": call_id,
+                            "function": {
+                                "name": inference_result["tool_call"].get("name"),
+                                "arguments": inference_result["tool_call"].get("arguments", {})
+                            }
+                        })
+                    elif inference_result["text"]:
+                        append_history(conversation_history, {
+                            "role": "assistant",
+                            "content": inference_result["text"]
+                        })
+                        await safe_send_json(websocket, {
+                            "type": "response",
+                            "text": inference_result["text"],
+                            "is_final": True
+                        })
+                    else:
+                        fallback_text = (
+                            "Sorry, Can not process your request right now. Please try again later."
+                            if not ok
+                            else "Done."
+                        )
+                        append_history(conversation_history, {
+                            "role": "assistant",
+                            "content": fallback_text
+                        })
+                        await safe_send_json(websocket, {
+                            "type": "response",
+                            "text": fallback_text,
+                            "is_final": True
+                        })
+                else:
+                    if tool_call_id in pending_tool_calls:
+                        tool_name = pending_tool_calls[tool_call_id]
+                        append_history(conversation_history, {
+                            "role": "tool",
+                            "name": tool_name,
+                            "content": result_text if ok else f"Tool error: {tool_error or result_text or 'unknown_error'}"
+                        })
+                        del pending_tool_calls[tool_call_id]
+
+                        extract_context_from_tool_result(
+                            tool_name,
+                            result_text if ok else f"Tool error: {tool_error or result_text or 'unknown_error'}",
+                            context_summary,
+                        )
+
+                    inference_result = await run_non_streaming_turn(
+                        stream_inference_with_history(system_prompt, conversation_history, context_summary),
+                        tools,
+                    )
+
+                    if inference_result["tool_call"]:
+                        if inference_result["text"]:
+                            await safe_send_json(websocket, {
+                                "type": "response",
+                                "text": inference_result["text"],
+                                "is_final": False
+                            })
+                        call_id = str(uuid.uuid4())
+                        pending_tool_calls[call_id] = inference_result["tool_call"].get("name")
+                        append_history(conversation_history, {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "id": call_id,
+                                "function": {
+                                    "name": inference_result["tool_call"].get("name"),
+                                    "arguments": inference_result["tool_call"].get("arguments", {})
+                                }
+                            }]
+                        })
+                        await safe_send_json(websocket, {
+                            "type": "tool_call",
+                            "id": call_id,
+                            "function": {
+                                "name": inference_result["tool_call"].get("name"),
+                                "arguments": inference_result["tool_call"].get("arguments", {})
+                            }
+                        })
+                    elif inference_result["text"]:
+                        append_history(conversation_history, {
+                            "role": "assistant",
+                            "content": inference_result["text"]
+                        })
+                        await safe_send_json(websocket, {
+                            "type": "response",
+                            "text": inference_result["text"],
+                            "is_final": True
+                        })
+                    else:
+                        fallback_text = (
+                            "Sorry, that action failed. Please try again."
+                            if not ok
+                            else "Done."
+                        )
+                        append_history(conversation_history, {
+                            "role": "assistant",
+                            "content": fallback_text
+                        })
+                        await safe_send_json(websocket, {
+                            "type": "response",
+                            "text": fallback_text,
+                            "is_final": True
+                        })
+
+            elif msg_type == "audio":
+                audio_data = message.get("data", "")
+                audio_format = message.get("format", "wav")
+
+                if audio_format == "pcm":
+                    audio_bytes = base64.b64decode(audio_data)
+                    audio_array = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+                    audio_buffer.append(audio_array)
+                else:
+                    audio_buffer.append(audio_data)
+
+            elif msg_type == "process":
+                if not audio_buffer:
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "No audio received"
+                    })
+                    continue
+
+                await websocket.send_json({"type": "processing", "status": "started"})
+
+                if isinstance(audio_buffer[0], str):
+                    audio_b64 = audio_buffer[0]
+                else:
+                    combined = np.concatenate(audio_buffer)
+                    wav_buffer = io.BytesIO()
+                    sf.write(wav_buffer, combined, sample_rate, format='WAV')
+                    wav_buffer.seek(0)
+                    audio_b64 = base64.b64encode(wav_buffer.read()).decode()
+
+                append_history(conversation_history, {
+                    "role": "user",
+                    "content": "[audio input]",
+                    "audio_b64": audio_b64
+                })
+
+                asyncio.create_task(transcribe_and_notify(
+                    audio_b64, transcription_language, websocket, conversation_history
+                ))
+
+                try:
+                    generator = (
+                        stream_inference_with_audio_and_history(audio_b64, system_prompt, conversation_history, context_summary)
+                        if len(conversation_history) > 1
+                        else stream_inference_with_audio(audio_b64, system_prompt)
+                    )
+                    inference_result = await run_non_streaming_turn(generator, tools)
+
+                    if inference_result["tool_call"]:
+                        if inference_result["text"]:
+                            await safe_send_json(websocket, {
+                                "type": "response",
+                                "text": inference_result["text"],
+                                "is_final": False
+                            })
+                        call_id = str(uuid.uuid4())
+                        pending_tool_calls[call_id] = inference_result["tool_call"].get("name")
+                        append_history(conversation_history, {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "id": call_id,
+                                "function": {
+                                    "name": inference_result["tool_call"].get("name"),
+                                    "arguments": inference_result["tool_call"].get("arguments", {})
+                                }
+                            }]
+                        })
+                        await safe_send_json(websocket, {
+                            "type": "tool_call",
+                            "id": call_id,
+                            "function": {
+                                "name": inference_result["tool_call"].get("name"),
+                                "arguments": inference_result["tool_call"].get("arguments", {})
+                            }
+                        })
+                    elif inference_result["text"]:
+                        append_history(conversation_history, {
+                            "role": "assistant",
+                            "content": inference_result["text"]
+                        })
+                        await safe_send_json(websocket, {
+                            "type": "response",
+                            "text": inference_result["text"],
+                            "is_final": True
+                        })
+
+                except Exception as e:
+                    print(f"Inference error (non-streaming): {e}")
+                    import traceback
+                    traceback.print_exc()
+                    if websocket.client_state == WebSocketState.CONNECTED:
+                        try:
+                            await websocket.send_json({
+                                "type": "error",
+                                "message": str(e)
+                            })
+                        except Exception:
+                            pass
+
+                audio_buffer.clear()
+
+            elif msg_type == "stage_change":
+                stage_config = message.get("stage_config", {})
+                new_stage = apply_new_stage(stage_config)
+
+                await websocket.send_json({
+                    "type": "stage_changed",
+                    "stage_id": new_stage["id"],
+                    "voice": new_stage.get("voice"),
+                    "tools_count": len(tools),
+                })
+
+            elif msg_type in ("get_history", "close"):
+                archived_payload = await persist_final_history(session_id, conversation_history)
+                final_history_payload = {
+                    "type": "final_history",
+                    "session_id": session_id,
+                    "saved_at": archived_payload.get("saved_at"),
+                    "history_version": archived_payload.get("history_version"),
+                }
+                if archived_payload.get("conversation_history"):
+                    final_history_payload["conversation_history"] = archived_payload["conversation_history"]
+                    final_history_payload["history"] = archived_payload["conversation_history"]
+
+                await safe_send_json(websocket, final_history_payload)
+                if msg_type == "close":
+                    await safe_send_json(websocket, {"type": "closing", "session_id": session_id})
+                    await websocket.close()
+                    break
+
+    except WebSocketDisconnect:
+        print("WebSocket disconnected (non-streaming)")
+        await persist_final_history(session_id, conversation_history)
+    except Exception as e:
+        print(f"WebSocket error (non-streaming): {e}")
+        import traceback
+        traceback.print_exc()
+        await persist_final_history(session_id, conversation_history)
+        try:
+            await websocket.send_json({"type": "error", "message": str(e)})
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Hausa Ultravox LLM Server")
     parser.add_argument("--host", default="0.0.0.0", help="Host to bind to")

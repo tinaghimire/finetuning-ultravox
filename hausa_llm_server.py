@@ -47,13 +47,11 @@ WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3")
 # Llama 3.3 70B supports 128K context - use 16K for good balance of context vs memory/latency
 MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", "16384"))
 GPU_MEMORY_UTILIZATION = float(os.environ.get("GPU_MEMORY_UTILIZATION", "0.90"))
-# Conversation history sliding window - 70B can handle more context
-MAX_HISTORY_TURNS = int(os.environ.get("MAX_HISTORY_TURNS", "12"))
 
 
 def extract_context_from_tool_result(tool_name: str, result: str, context_summary: dict) -> None:
     """
-    Extract important facts from tool results to preserve across sliding window.
+    Extract important facts from tool results to inject into the system prompt via context_summary.
     Modifies context_summary in-place.
     """
     try:
@@ -721,11 +719,10 @@ async def stream_inference_with_history(
     
     turns = [{"role": "system", "content": effective_prompt}]
     
-    # Sliding window for conversation history - 70B model can handle more context
-    history_slice = conversation_history[-MAX_HISTORY_TURNS:] if conversation_history else []
+    history_messages = conversation_history or []
     included_turns = []
     last_role = None  # Track last role to prevent consecutive same-role turns
-    for msg in history_slice:
+    for msg in history_messages:
         role = msg.get("role")
         content = msg.get("content")
         
@@ -765,7 +762,7 @@ async def stream_inference_with_history(
             included_turns.append(f"tool({tool_name}): {result[:30]}...")
             last_role = "tool"
     
-    print(f"[history] Building prompt with {len(included_turns)} turns from {len(history_slice)} in history: {included_turns}")
+    print(f"[history] Building prompt with {len(included_turns)} turns from {len(history_messages)} in history: {included_turns}")
     
     t_prompt0 = time.perf_counter()
     prompt = tokenizer.apply_chat_template(
@@ -911,11 +908,10 @@ async def stream_inference_with_audio_and_history(
     
     turns = [{"role": "system", "content": effective_prompt}]
     
-    # Sliding window for conversation history - 70B model can handle more context
-    history_slice = conversation_history[-MAX_HISTORY_TURNS:] if conversation_history else []
+    history_messages = conversation_history or []
     included_turns = []
     last_role = None  # Track last role to prevent consecutive same-role turns
-    for msg in history_slice:
+    for msg in history_messages:
         role = msg.get("role")
         content = msg.get("content")
         
@@ -956,7 +952,7 @@ async def stream_inference_with_audio_and_history(
             included_turns.append(f"tool({tool_name}): {result[:30]}...")
             last_role = "tool"
     
-    print(f"[history] Building prompt with {len(included_turns)} turns from {len(history_slice)} in history: {included_turns}")
+    print(f"[history] Building prompt with {len(included_turns)} turns from {len(history_messages)} in history: {included_turns}")
     
     turns.append({"role": "user", "content": "<|audio|>"})
     

@@ -427,17 +427,29 @@ def build_tool_prompt(tools_list):
 ## TOOLS
 You have access to tools. When you need to perform an action, use a tool.
 
-To call a tool, respond with EXACTLY this format on a single line:
-<tool>{{"name": "tool_name", "args": {{"param": "value"}}}}</tool>
+**CRITICAL JSON FORMAT - PAY ATTENTION TO TYPES:**
+- Strings: use quotes → "text"
+- Numbers: NO quotes → 42 (not "42")
+- Enums: use quotes → "GB" or "days"
+
+To call a tool, output EXACTLY this JSON format on a single line (no extra text):
+{{"tool_call": {{"name": "tool_name", "arguments": {{"textParam": "hello", "numberParam": 42}}}}}}
+
+**EXAMPLE - getBundleRecommendations (numbers WITHOUT quotes):**
+{{"tool_call": {{"name": "getBundleRecommendations", "arguments": {{"dataAmount": 2, "dataUnit": "GB", "duration": 7, "durationUnit": "days"}}}}}}
+
+**EXAMPLE - checkBalance:**
+{{"tool_call": {{"name": "checkBalance", "arguments": {{"balanceType": "all"}}}}}}
 
 Available tools:
 {''.join(tool_docs)}
 
-IMPORTANT RULES:
-1. When you decide to use a tool, output ONLY the <tool>...</tool> line, nothing else.
-2. After I give you the tool result, continue the conversation naturally.
-3. Only call tools when the user's request requires it.
-4. If no tool is needed, just respond normally without any <tool> tags.
+**CRITICAL RULES:**
+1. ALL (required) parameters MUST be included or the call FAILS.
+2. When you decide to use a tool, output ONLY the JSON tool call, nothing else before or after.
+3. NEVER say "let me check" or "I'll look that up" without IMMEDIATELY outputting a tool call in the same response.
+4. After I give you the tool result, continue the conversation naturally.
+5. If no tool is needed, respond normally without any tool call JSON.
 """
 
 
@@ -445,10 +457,11 @@ def parse_tool_call(text):
     """
     Parse tool call from LLM response.
     
-    Handles multiple formats the LLM might output:
-    1. <tool>{"name": "...", "args": {...}}</tool>
-    2. {"tool_call": {"name": "...", ...}}
-    3. Raw JSON with name + args/arguments
+    Primary format: {"tool_call": {"name": "...", "arguments": {...}}}
+    
+    Also handles legacy formats for backwards compatibility:
+    - <tool>{"name": "...", "args": {...}}</tool>
+    - {"name": "...", "args": {...}}
     """
     def _normalize_tool_payload(payload):
         """
@@ -458,39 +471,52 @@ def parse_tool_call(text):
         if not isinstance(payload, dict):
             return None
 
-        # Common direct shape: {"name": "...", "args"/"arguments": {...}}
+        # Primary format: {"tool_call": {"name": "...", "arguments": {...}}}
+        nested_call = payload.get("tool_call")
+        if isinstance(nested_call, dict):
+            return _normalize_tool_payload(nested_call)
+
+        # Direct shape: {"name": "...", "args"/"arguments": {...}}
         if "name" in payload:
             tool_name = payload.get("name")
-            tool_args = payload.get("args") or payload.get("arguments") or payload.get("parameters") or {}
+            tool_args = payload.get("arguments") or payload.get("args") or payload.get("parameters") or {}
             if tool_name:
                 return {
                     "name": tool_name,
                     "arguments": tool_args if isinstance(tool_args, dict) else {}
                 }
 
-        # Alternate direct shape: {"tool": "tool_name", "args": {...}}
+        # Alternate shape: {"tool": "tool_name", "args": {...}}
         if isinstance(payload.get("tool"), str):
             tool_name = payload.get("tool")
-            tool_args = payload.get("args") or payload.get("arguments") or payload.get("parameters") or {}
+            tool_args = payload.get("arguments") or payload.get("args") or payload.get("parameters") or {}
             return {
                 "name": tool_name,
                 "arguments": tool_args if isinstance(tool_args, dict) else {}
             }
 
-        # Nested shape: {"tool": {"name": "...", "args"/"arguments": {...}}}
+        # Nested shape: {"tool": {"name": "...", ...}}
         nested_tool = payload.get("tool")
         if isinstance(nested_tool, dict):
             return _normalize_tool_payload(nested_tool)
 
-        # Nested shape: {"tool_call": {"name": "...", ...}} or {"tool_call":{"tool":{...}}}
-        nested_call = payload.get("tool_call")
-        if isinstance(nested_call, dict):
-            return _normalize_tool_payload(nested_call)
-
         return None
 
-    # Strategy 1: <tool>...</tool> format with GREEDY match for nested JSON
-    # Use greedy .* to capture entire JSON including nested braces
+    # Strategy 1 (PRIMARY): {"tool_call": {"name": "...", "arguments": {...}}}
+    # Match the entire {"tool_call": {...}} object with nested braces
+    tool_call_pattern = r'\{"tool_call"\s*:\s*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}\}'
+    match = re.search(tool_call_pattern, text, re.DOTALL)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            normalized = _normalize_tool_payload(parsed)
+            if normalized:
+                print(f"[tool_parse] JSON format success: {normalized['name']} with args {normalized['arguments']}")
+                return normalized
+        except json.JSONDecodeError as e:
+            print(f"[tool_parse] JSON format decode failed: {e}, text: {match.group(0)[:100]}")
+    
+    # Strategy 2 (LEGACY): <tool>...</tool> format
     tool_tag_pattern = r'<tool>\s*(\{.*\})\s*</tool>'
     match = re.search(tool_tag_pattern, text, re.DOTALL)
     if match:
@@ -498,35 +524,19 @@ def parse_tool_call(text):
             parsed = json.loads(match.group(1))
             normalized = _normalize_tool_payload(parsed)
             if normalized:
-                print(f"[tool_parse] Strategy 1 success: {normalized['name']} with args {normalized['arguments']}")
+                print(f"[tool_parse] XML tag format success: {normalized['name']} with args {normalized['arguments']}")
                 return normalized
         except json.JSONDecodeError as e:
-            print(f"[tool_parse] Strategy 1 JSON decode failed: {e}, text: {match.group(1)[:100]}")
+            print(f"[tool_parse] XML tag format decode failed: {e}, text: {match.group(1)[:100]}")
     
-    # Strategy 2: {"tool_call": ...} format (fallback)
-    old_pattern = r'\{"tool_call"\s*:\s*(\{[^{}]*(?:\{[^{}]*\}[^{}]*)?\})\}'
-    match = re.search(old_pattern, text, re.DOTALL)
-    if match:
-        try:
-            inner = json.loads(match.group(1))
-            if inner.get("name"):
-                print(f"[tool_parse] Strategy 2 success: {inner.get('name')}")
-                return {
-                    "name": inner.get("name"),
-                    "arguments": inner.get("args") or inner.get("arguments") or {}
-                }
-        except json.JSONDecodeError as e:
-            print(f"[tool_parse] Strategy 2 JSON decode failed: {e}")
-    
-    # Strategy 3: Look for any complete JSON object with "name" or "tool" field
-    # Find all potential JSON objects
+    # Strategy 3 (FALLBACK): Any JSON object with recognizable tool fields
     json_candidates = re.findall(r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)?\}', text)
     for candidate in json_candidates:
         try:
             parsed = json.loads(candidate)
             normalized = _normalize_tool_payload(parsed)
             if normalized:
-                print(f"[tool_parse] Strategy 3 success: {normalized['name']}")
+                print(f"[tool_parse] Raw JSON fallback success: {normalized['name']}")
                 return normalized
         except json.JSONDecodeError:
             continue
@@ -539,34 +549,117 @@ def find_tool_payload_start(full_response: str) -> int:
     Find where a tool payload starts in a streamed response.
 
     Supports:
-    - <tool>...</tool>
-    - raw JSON payloads with "name"/"tool"/"tool_call" markers
+    - {"tool_call": ...} (primary)
+    - <tool>...</tool> (legacy)
     Returns -1 if no likely tool payload is found.
     """
+    # Check for JSON tool_call format first (primary)
+    tool_call_match = re.search(r'"tool_call"\s*:', full_response)
+    if tool_call_match:
+        return full_response.rfind('{', 0, tool_call_match.start())
+    
+    # Check for legacy XML format
     tool_tag_start = full_response.find('<tool')
     if tool_tag_start >= 0:
         return tool_tag_start
 
-    marker_match = re.search(r'"(name|tool|tool_call)"\s*:', full_response)
+    # Check for other JSON markers
+    marker_match = re.search(r'"(name|tool)"\s*:', full_response)
     if not marker_match:
         return -1
     return full_response.rfind('{', 0, marker_match.start())
 
 
+def coerce_arg_types(args: dict, tool_schema: dict) -> dict:
+    """
+    Coerce argument types based on tool schema.
+    LLMs often output "7" instead of 7 for numbers.
+    
+    Returns a new dict with coerced types.
+    """
+    if not args or not tool_schema:
+        return args
+    
+    properties = tool_schema.get("parameters", {}).get("properties", {})
+    coerced = dict(args)
+    
+    for key, value in args.items():
+        param_def = properties.get(key, {})
+        expected_type = param_def.get("type")
+        
+        if expected_type == "number" and isinstance(value, str):
+            try:
+                coerced[key] = float(value) if '.' in value else int(value)
+                print(f"[type_coerce] {key}: '{value}' (str) -> {coerced[key]} (number)")
+            except ValueError:
+                print(f"[type_coerce] Failed to convert {key}='{value}' to number")
+        
+        elif expected_type == "integer" and isinstance(value, str):
+            try:
+                coerced[key] = int(float(value))  # Handle "7.0" -> 7
+                print(f"[type_coerce] {key}: '{value}' (str) -> {coerced[key]} (int)")
+            except ValueError:
+                print(f"[type_coerce] Failed to convert {key}='{value}' to integer")
+        
+        elif expected_type == "boolean" and isinstance(value, str):
+            coerced[key] = value.lower() in ("true", "1", "yes")
+            print(f"[type_coerce] {key}: '{value}' (str) -> {coerced[key]} (bool)")
+    
+    return coerced
+
+
 def validate_tool_call(tool_call, available_tools):
-    """Validate that a tool call is valid against available tools."""
+    """
+    Validate tool call against available tools.
+    
+    Checks:
+    1. Tool exists
+    2. Required parameters are present
+    3. Coerces argument types (string -> number, etc.)
+    
+    Returns:
+        (is_valid, error_or_none, coerced_tool_call)
+    """
     if not tool_call or not tool_call.get("name"):
-        return False, "No tool name provided"
+        return False, "No tool name provided", None
     
     tool_name = tool_call["name"]
     tool_def = next((t for t in available_tools if t["name"] == tool_name), None)
     
     if not tool_def:
-        print(f"Tool validation failed: '{tool_name}' not in available tools")
-        return False, f"Unknown tool: {tool_name}"
+        print(f"[validate] Tool '{tool_name}' not in available tools")
+        return False, f"Unknown tool: {tool_name}", None
     
-    print(f"Tool call validated: {tool_name}")
-    return True, None
+    # Check required parameters
+    args = tool_call.get("arguments", {})
+    required = tool_def.get("parameters", {}).get("required", [])
+    missing = [r for r in required if r not in args]
+    
+    if missing:
+        print(f"[validate] Tool '{tool_name}' missing required params: {missing}")
+        # Try to fill with defaults if available
+        properties = tool_def.get("parameters", {}).get("properties", {})
+        for param in missing:
+            default = properties.get(param, {}).get("default")
+            if default is not None:
+                args[param] = default
+                print(f"[validate] Filled missing param '{param}' with default: {default}")
+        
+        # Re-check after defaults
+        still_missing = [r for r in required if r not in args]
+        if still_missing:
+            return False, f"Missing required parameters: {still_missing}", None
+    
+    # Type coercion
+    coerced_args = coerce_arg_types(args, tool_def)
+    
+    coerced_tool_call = {
+        "name": tool_name,
+        "arguments": coerced_args
+    }
+    
+    print(f"[validate] Tool call validated: {tool_name} with args {coerced_args}")
+    return True, None, coerced_tool_call
 
 
 def clean_response(text):
@@ -1438,10 +1531,10 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         if '<tool' in full_response or '"name"' in full_response or '"tool"' in full_response or '"tool_call"' in full_response:
                             tool_call = parse_tool_call(full_response)
                             if tool_call:
-                                is_valid, error = validate_tool_call(tool_call, tools)
+                                is_valid, error, coerced_tool_call = validate_tool_call(tool_call, tools)
                                 if is_valid:
-                                    tool_call_found = tool_call
-                                    print(f"[tool] Found valid tool call after stage change: {tool_call}")
+                                    tool_call_found = coerced_tool_call
+                                    print(f"[tool] Found valid tool call after stage change: {coerced_tool_call}")
                                     break
                         
                         # Stream text to client, holding back potential tool payload
@@ -1539,10 +1632,10 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         if '<tool' in full_response or '"name"' in full_response or '"tool"' in full_response or '"tool_call"' in full_response:
                             tool_call = parse_tool_call(full_response)
                             if tool_call:
-                                is_valid, error = validate_tool_call(tool_call, tools)
+                                is_valid, error, coerced_tool_call = validate_tool_call(tool_call, tools)
                                 if is_valid:
-                                    tool_call_found = tool_call
-                                    print(f"[tool] Found valid tool call after tool result: {tool_call}")
+                                    tool_call_found = coerced_tool_call
+                                    print(f"[tool] Found valid tool call after tool result: {coerced_tool_call}")
                                     break
                         
                         # Stream text to client, holding back potential tool payload
@@ -1677,10 +1770,10 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         if '<tool' in full_response or '"name"' in full_response or '"tool"' in full_response or '"tool_call"' in full_response:
                             tool_call = parse_tool_call(full_response)
                             if tool_call:
-                                is_valid, error = validate_tool_call(tool_call, tools)
+                                is_valid, error, coerced_tool_call = validate_tool_call(tool_call, tools)
                                 if is_valid:
-                                    tool_call_found = tool_call
-                                    print(f"[tool] Found valid tool call in accumulated response: {tool_call}")
+                                    tool_call_found = coerced_tool_call
+                                    print(f"[tool] Found valid tool call in accumulated response: {coerced_tool_call}")
                                     break
                                 else:
                                     print(f"[tool] Invalid tool call: {error}")
@@ -1819,10 +1912,10 @@ async def run_non_streaming_turn(
         if '<tool' in full_response or '"name"' in full_response or '"tool"' in full_response or '"tool_call"' in full_response:
             tool_call = parse_tool_call(full_response)
             if tool_call:
-                is_valid, error = validate_tool_call(tool_call, tools)
+                is_valid, error, coerced_tool_call = validate_tool_call(tool_call, tools)
                 if is_valid:
-                    tool_call_found = tool_call
-                    print(f"[tool] Found valid tool call in non-streaming response: {tool_call}")
+                    tool_call_found = coerced_tool_call
+                    print(f"[tool] Found valid tool call in non-streaming response: {coerced_tool_call}")
                     break
                 print(f"[tool] Invalid tool call in non-streaming response: {error}")
 

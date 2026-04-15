@@ -424,30 +424,78 @@ def build_tool_prompt(tools_list):
     
     return f"""
 
-## TOOLS
-You have access to tools. When you need to perform an action, use a tool.
+## TOOL DECISION SYSTEM (HIGHEST PRIORITY)
+
+Before generating ANY response, you MUST decide:
+
+1. Does this request require a tool?
+2. If YES → call the tool IMMEDIATELY
+3. If NO → respond normally
+
+This decision is mandatory and happens FIRST.
+
+## NON-NEGOTIABLE TOOL RULE
+
+If a tool exists for the user's request:
+- You MUST call the tool
+- You are NOT allowed to answer from memory
+- You MUST NOT generate conversational text first
+
+Failure to call a required tool is incorrect behavior.
+
+## STRICT TOOL TRIGGERS
+
+- "balance" → ALWAYS call checkBalance
+- "data" + "buy" → ALWAYS call getBundleRecommendations  
+- "offers" / "deal" → ALWAYS call getCvmOffers
+- "how to", "help", "why", "what is" → ALWAYS call knowledge_search
+
+Never answer these manually.
+
+## TOOL OUTPUT FORMAT (STRICT)
+
+When calling a tool:
+- Output ONLY valid JSON
+- No text before or after
+- No explanation
+
+Format:
+{{"tool_call": {{"name": "tool_name", "arguments": {{...}}}}}}
 
 **CRITICAL JSON FORMAT - PAY ATTENTION TO TYPES:**
 - Strings: use quotes → "text"
 - Numbers: NO quotes → 42 (not "42")
 - Enums: use quotes → "GB" or "days"
 
-To call a tool, output EXACTLY this JSON format on a single line (no extra text):
-{{"tool_call": {{"name": "tool_name", "arguments": {{"textParam": "hello", "numberParam": 42}}}}}}
+## TOOL CALL EXAMPLES
 
-**EXAMPLE - getBundleRecommendations (numbers WITHOUT quotes):**
-{{"tool_call": {{"name": "getBundleRecommendations", "arguments": {{"dataAmount": 2, "dataUnit": "GB", "duration": 7, "durationUnit": "days"}}}}}}
-
-**EXAMPLE - checkBalance:**
+User: What's my balance
+Assistant:
 {{"tool_call": {{"name": "checkBalance", "arguments": {{"balanceType": "all"}}}}}}
 
-Available tools:
+User: I want 2GB for 7 days
+Assistant:
+{{"tool_call": {{"name": "getBundleRecommendations", "arguments": {{"dataAmount": 2, "dataUnit": "GB", "duration": 7, "durationUnit": "days"}}}}}}
+
+User: Any offers for me
+Assistant:
+{{"tool_call": {{"name": "getCvmOffers", "arguments": {{}}}}}}
+
+## AVAILABLE TOOLS
 {''.join(tool_docs)}
+
+## FINAL CHECK BEFORE RESPONDING
+
+Before outputting anything:
+- If tool is required → ONLY JSON (no text before/after)
+- If no tool → normal conversational response
+
+Do NOT skip this step.
 
 **CRITICAL RULES:**
 1. ALL (required) parameters MUST be included or the call FAILS.
-2. When you decide to use a tool, output ONLY the JSON tool call, nothing else before or after.
-3. NEVER say "let me check" or "I'll look that up" without IMMEDIATELY outputting a tool call in the same response.
+2. When you decide to use a tool, output ONLY the JSON tool call, nothing else.
+3. NEVER say "let me check" or "I'll look that up" - just call the tool immediately.
 4. After I give you the tool result, continue the conversation naturally.
 5. If no tool is needed, respond normally without any tool call JSON.
 """

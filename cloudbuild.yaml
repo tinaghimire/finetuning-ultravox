@@ -1,8 +1,17 @@
 steps:
-  # Build the Docker image
+  # Pull previous image for cache (ignore failure if no image exists yet)
+  - name: 'gcr.io/cloud-builders/docker'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - 'docker pull us-central1-docker.pkg.dev/$PROJECT_ID/ultravox-llama/hausa-llm-server:latest || true'
+
+  # Build the Docker image with layer cache from previous build
   - name: 'gcr.io/cloud-builders/docker'
     args:
       - 'build'
+      - '--cache-from'
+      - 'us-central1-docker.pkg.dev/$PROJECT_ID/ultravox-llama/hausa-llm-server:latest'
       - '-t'
       - 'us-central1-docker.pkg.dev/$PROJECT_ID/ultravox-llama/hausa-llm-server:$COMMIT_SHA'
       - '-t'
@@ -25,5 +34,7 @@ images:
   - 'us-central1-docker.pkg.dev/$PROJECT_ID/ultravox-llama/hausa-llm-server:$COMMIT_SHA'
   - 'us-central1-docker.pkg.dev/$PROJECT_ID/ultravox-llama/hausa-llm-server:latest'
 
+timeout: 7200s
 options:
+  machineType: 'E2_HIGHCPU_32'
   logging: CLOUD_LOGGING_ONLY

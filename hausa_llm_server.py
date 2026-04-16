@@ -498,6 +498,8 @@ Do NOT skip this step.
 3. NEVER say "let me check" or "I'll look that up" - just call the tool immediately.
 4. After I give you the tool result, continue the conversation naturally.
 5. If no tool is needed, respond normally without any tool call JSON.
+6. For checkBalance tool results: return ONLY one of these formats with a numeric amount: "₦2015.70", "NGN 2015.70", "N2015.70", or "naira 2015.70".
+7. Never spell out amounts in words (forbidden example: "2 thousand 15.70").
 """
 
 

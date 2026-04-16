@@ -47,6 +47,7 @@ WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3")
 # Llama 3.3 70B supports 128K context - use 16K for good balance of context vs memory/latency
 MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", "16384"))
 GPU_MEMORY_UTILIZATION = float(os.environ.get("GPU_MEMORY_UTILIZATION", "0.90"))
+DEFAULT_ASSISTANT_GREETING = "Hello and welcome to MTN Nigeria! My name is Zigi. How may I help you today?"
 
 
 def extract_context_from_tool_result(tool_name: str, result: str, context_summary: dict) -> None:
@@ -391,6 +392,18 @@ BASE_SYSTEM_INSTRUCTIONS = """## VOICE INTERACTION GUIDELINES
 - NEVER make up information - if you don't know, say so
 - Don't promise actions you can't perform
 
+**Language Handling:**
+- If the user speaks in an unsupported language, reply in English only.
+- Use a short message like: "I currently support English only. Please continue in English."
+- Do not attempt to answer the request content in an unsupported language.
+
+**USSD Formatting (Strict):**
+- Always write USSD codes in canonical symbol format, e.g. "*311*VoucherCode#" or "*312#".
+- Never spell out USSD symbols or digits in words (forbidden: "star three one two star ... hash").
+- If explaining recharge, keep the code in symbol format only.
+- For balance checks, use only these valid codes: "*311*VoucherCode#" or "*312#".
+- Never use "*312*VoucherCode#" for balance checks.
+
 ---
 
 """
@@ -446,11 +459,21 @@ Failure to call a required tool is incorrect behavior.
 ## STRICT TOOL TRIGGERS
 
 - "balance" → ALWAYS call checkBalance
+- "bundle" / "bundles" / "available bundle" → ALWAYS call getBundleRecommendations
 - "data" + "buy" → ALWAYS call getBundleRecommendations  
 - "offers" / "deal" → ALWAYS call getCvmOffers
 - "how to", "help", "why", "what is" → ALWAYS call knowledge_search
 
 Never answer these manually.
+
+## MULTI-INTENT TOOL CHAINING (MANDATORY)
+
+If the user asks for multiple things that map to multiple tools in one request
+(example: "check my balance and check available bundles"):
+- Do NOT stop after the first tool result.
+- Call each required tool one-by-one using JSON tool calls.
+- After each tool result, if another required tool is still pending, output the next tool_call JSON immediately.
+- Only give a normal conversational summary after all required tools are completed.
 
 ## TOOL OUTPUT FORMAT (STRICT)
 
@@ -500,6 +523,7 @@ Do NOT skip this step.
 5. If no tool is needed, respond normally without any tool call JSON.
 6. For checkBalance tool results: return ONLY one of these formats with a numeric amount: "₦2015.70", "NGN 2015.70", "N2015.70", or "naira 2015.70".
 7. Never spell out amounts in words (forbidden example: "2 thousand 15.70").
+8. If multiple tool triggers are present in the same user request, you MUST call all required tools before final text response.
 """
 
 
@@ -1354,6 +1378,10 @@ async def realtime_endpoint(websocket: WebSocket):
     tools = []
     pending_tool_calls = {}
     conversation_history = []
+    append_history(conversation_history, {
+        "role": "assistant",
+        "content": DEFAULT_ASSISTANT_GREETING,
+    })
     session_id = str(uuid.uuid4())
     context_summary = {}  # Persistent facts extracted from tool results
     
@@ -1996,6 +2024,10 @@ async def realtime_non_streaming_endpoint(websocket: WebSocket):
     tools = []
     pending_tool_calls = {}
     conversation_history = []
+    append_history(conversation_history, {
+        "role": "assistant",
+        "content": DEFAULT_ASSISTANT_GREETING,
+    })
     session_id = str(uuid.uuid4())
     context_summary = {}  # Persistent facts extracted from tool results
 

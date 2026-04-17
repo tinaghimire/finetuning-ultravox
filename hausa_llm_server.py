@@ -1384,7 +1384,15 @@ async def realtime_endpoint(websocket: WebSocket):
     })
     session_id = str(uuid.uuid4())
     context_summary = {}  # Persistent facts extracted from tool results
-    
+
+    # Cache the most recent user audio clip (base64 wav) for the current tool-call chain.
+    # Re-fed to the Ultravox multimodal model on every `tool_result` follow-up inference so
+    # the model keeps the user's ORIGINAL spoken intent in view (e.g. "check balance AND
+    # buy data") instead of only seeing the single just-returned tool result. This is what
+    # enables sequential/multi-intent tool calling and follow-up questions after a tool call.
+    # Reset when a stage reset clears history; overwritten on each new user `process`.
+    current_turn_audio_b64: Optional[str] = None
+
     default_prompt = """You are a helpful voice assistant.
 Respond naturally to what the user says.
 If you cannot understand the audio, ask the user to repeat themselves."""
@@ -1401,7 +1409,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
     
     def apply_new_stage(stage_config):
         """Apply a new stage configuration."""
-        nonlocal system_prompt, tools, transcription_language, current_stage
+        nonlocal system_prompt, tools, transcription_language, current_stage, current_turn_audio_b64
         
         current_stage["id"] += 1
         print(f"Transitioning to stage {current_stage['id']}")
@@ -1432,6 +1440,9 @@ If you cannot understand the audio, ask the user to repeat themselves."""
         
         if "initialMessages" in stage_config:
             conversation_history.clear()
+            # Stage reset invalidates the pending user audio - the prior utterance no longer
+            # applies to the new stage context.
+            current_turn_audio_b64 = None
             for msg in stage_config["initialMessages"]:
                 append_history(conversation_history, {
                     "role": msg.get("role", "user").lower().replace("message_role_", ""),
@@ -1593,12 +1604,29 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     
                     await websocket.send_json({"type": "processing", "status": "new_stage"})
                     
-                    # Generate response after stage change (text-only, no new audio)
+                    # Generate response after stage change.
+                    # Re-feed the user's original audio via Ultravox if we still have it so
+                    # the model keeps the user's full original intent in view (enables
+                    # sequential tool chaining). Falls back to text-only if no audio
+                    # is cached (e.g. stage reset wiped history).
                     full_response = ""
                     sent_text = ""
                     tool_call_found = None
-                    
-                    async for chunk in stream_inference_with_history(system_prompt, conversation_history, context_summary):
+
+                    followup_generator = (
+                        stream_inference_with_audio_and_history(
+                            current_turn_audio_b64,
+                            system_prompt,
+                            conversation_history,
+                            context_summary,
+                        )
+                        if current_turn_audio_b64
+                        else stream_inference_with_history(
+                            system_prompt, conversation_history, context_summary
+                        )
+                    )
+
+                    async for chunk in followup_generator:
                         clean_chunk = strip_thinking(chunk)
                         if not clean_chunk:
                             continue
@@ -1694,12 +1722,29 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             context_summary,
                         )
                     
-                    # Generate response after tool result (text-only)
+                    # Generate response after tool result.
+                    # Re-feed the user's original audio via Ultravox if still cached so
+                    # the model keeps the full original intent in view (enables sequential
+                    # tool chaining and follow-up questions). Falls back to text-only if
+                    # no audio is cached.
                     full_response = ""
                     sent_text = ""
                     tool_call_found = None
-                    
-                    async for chunk in stream_inference_with_history(system_prompt, conversation_history, context_summary):
+
+                    followup_generator = (
+                        stream_inference_with_audio_and_history(
+                            current_turn_audio_b64,
+                            system_prompt,
+                            conversation_history,
+                            context_summary,
+                        )
+                        if current_turn_audio_b64
+                        else stream_inference_with_history(
+                            system_prompt, conversation_history, context_summary
+                        )
+                    )
+
+                    async for chunk in followup_generator:
                         clean_chunk = strip_thinking(chunk)
                         if not clean_chunk:
                             continue
@@ -1808,7 +1853,12 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     sf.write(wav_buffer, combined, sample_rate, format='WAV')
                     wav_buffer.seek(0)
                     audio_b64 = base64.b64encode(wav_buffer.read()).decode()
-                
+
+                # Cache this user audio so subsequent `tool_result` follow-up inferences
+                # can re-feed it to Ultravox and keep the user's full original intent in
+                # view across sequential tool calls.
+                current_turn_audio_b64 = audio_b64
+
                 # Add user message placeholder immediately (will be updated with transcript later)
                 append_history(conversation_history, {
                     "role": "user",
@@ -2031,6 +2081,13 @@ async def realtime_non_streaming_endpoint(websocket: WebSocket):
     session_id = str(uuid.uuid4())
     context_summary = {}  # Persistent facts extracted from tool results
 
+    # Cache the most recent user audio clip (base64 wav) for the current tool-call chain.
+    # Re-fed to the Ultravox multimodal model on every `tool_result` follow-up inference so
+    # the model keeps the user's ORIGINAL spoken intent in view (e.g. "check balance AND
+    # buy data") instead of only seeing the just-returned tool result. This is what
+    # enables sequential/multi-intent tool calling and follow-up questions after a tool call.
+    current_turn_audio_b64: Optional[str] = None
+
     default_prompt = """You are a helpful voice assistant.
 Respond naturally to what the user says.
 If you cannot understand the audio, ask the user to repeat themselves."""
@@ -2047,7 +2104,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
 
     def apply_new_stage(stage_config):
         """Apply a new stage configuration."""
-        nonlocal system_prompt, tools, transcription_language, current_stage
+        nonlocal system_prompt, tools, transcription_language, current_stage, current_turn_audio_b64
 
         current_stage["id"] += 1
         print(f"Transitioning to stage {current_stage['id']}")
@@ -2078,6 +2135,9 @@ If you cannot understand the audio, ask the user to repeat themselves."""
 
         if "initialMessages" in stage_config:
             conversation_history.clear()
+            # Stage reset invalidates the pending user audio - the prior utterance no longer
+            # applies to the new stage context.
+            current_turn_audio_b64 = None
             for msg in stage_config["initialMessages"]:
                 append_history(conversation_history, {
                     "role": msg.get("role", "user").lower().replace("message_role_", ""),
@@ -2236,8 +2296,24 @@ If you cannot understand the audio, ask the user to repeat themselves."""
 
                     await websocket.send_json({"type": "processing", "status": "new_stage"})
 
+                    # Re-feed the user's original audio on this follow-up inference if we
+                    # still have it cached. This keeps the user's full original intent in
+                    # view and enables sequential tool chaining. Falls back to text-only
+                    # when no audio is cached (e.g. stage reset wiped it).
+                    followup_generator = (
+                        stream_inference_with_audio_and_history(
+                            current_turn_audio_b64,
+                            system_prompt,
+                            conversation_history,
+                            context_summary,
+                        )
+                        if current_turn_audio_b64
+                        else stream_inference_with_history(
+                            system_prompt, conversation_history, context_summary
+                        )
+                    )
                     inference_result = await run_non_streaming_turn(
-                        stream_inference_with_history(system_prompt, conversation_history, context_summary),
+                        followup_generator,
                         tools,
                     )
 
@@ -2309,8 +2385,24 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             context_summary,
                         )
 
+                    # Re-feed the user's original audio on this follow-up inference if we
+                    # still have it cached. This keeps the user's full original intent in
+                    # view and enables sequential tool chaining and follow-up questions
+                    # after a tool call. Falls back to text-only when no audio is cached.
+                    followup_generator = (
+                        stream_inference_with_audio_and_history(
+                            current_turn_audio_b64,
+                            system_prompt,
+                            conversation_history,
+                            context_summary,
+                        )
+                        if current_turn_audio_b64
+                        else stream_inference_with_history(
+                            system_prompt, conversation_history, context_summary
+                        )
+                    )
                     inference_result = await run_non_streaming_turn(
-                        stream_inference_with_history(system_prompt, conversation_history, context_summary),
+                        followup_generator,
                         tools,
                     )
 
@@ -2396,6 +2488,11 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     sf.write(wav_buffer, combined, sample_rate, format='WAV')
                     wav_buffer.seek(0)
                     audio_b64 = base64.b64encode(wav_buffer.read()).decode()
+
+                # Cache this user audio so subsequent `tool_result` follow-up inferences
+                # can re-feed it to Ultravox and keep the user's full original intent in
+                # view across sequential tool calls.
+                current_turn_audio_b64 = audio_b64
 
                 append_history(conversation_history, {
                     "role": "user",

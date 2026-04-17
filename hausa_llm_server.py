@@ -519,7 +519,7 @@ Do NOT skip this step.
 1. ALL (required) parameters MUST be included or the call FAILS.
 2. When you decide to use a tool, output ONLY the JSON tool call, nothing else.
 3. NEVER say "let me check" or "I'll look that up" - just call the tool immediately.
-4. After each tool result: if the user's request still needs another tool (e.g. data balance AND airtime AND a purchase), output ONLY the next `{"tool_call": ...}` JSON — no summary or filler until every required tool has been called. After the last needed tool returns, continue naturally with one final answer.
+4. After each tool result: if the user's request still needs another tool (e.g. data balance AND airtime AND a purchase), output ONLY the next `{{"tool_call": ...}}` JSON - no summary or filler until every required tool has been called. After the last needed tool returns, continue naturally with one final answer.
 5. If no tool is needed, respond normally without any tool call JSON.
 6. For checkBalance tool results: return ONLY one of these formats with a numeric amount: "₦2015.70", "NGN 2015.70", "N2015.70", or "naira 2015.70".
 7. Never spell out amounts in words (forbidden example: "2 thousand 15.70").

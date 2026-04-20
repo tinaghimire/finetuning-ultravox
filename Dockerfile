@@ -25,7 +25,7 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 WORKDIR /app
 
 # Copy project and install with uv sync (creates .venv, uses uv.lock)
-COPY pyproject.toml uv.lock hausa_llm_server.py ./
+COPY pyproject.toml uv.lock hausa_llm_server.py hello.wav ./
 ENV UV_PYTHON=3.12
 RUN uv sync --frozen --no-dev
 

@@ -48,6 +48,10 @@ WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3")
 # Llama 3.3 70B supports 128K context - use 16K for good balance of context vs memory/latency
 MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", "16384"))
 GPU_MEMORY_UTILIZATION = float(os.environ.get("GPU_MEMORY_UTILIZATION", "0.90"))
+# Hard cap on sequential tool calls within a SINGLE user turn. Prevents the model
+# from entering a recovery / duplicate-tool-call loop (e.g. re-calling checkBalance
+# over and over after an unrelated tool returns an error).
+MAX_TOOL_CALLS_PER_TURN = int(os.environ.get("MAX_TOOL_CALLS_PER_TURN", "6"))
 DEFAULT_ASSISTANT_GREETING = "Hello and welcome to MTN Nigeria! My name is Zigi. How may I help you today?"
 
 
@@ -77,6 +81,33 @@ def pick_intermediate_filler() -> str:
         str: A randomly chosen filler phrase.
     """
     return random.choice(_INTERMEDIATE_FILLERS)
+
+
+def make_tool_call_signature(tool_call: Dict[str, Any]) -> str:
+    """
+    Build a deterministic string signature for a tool call so we can
+    detect duplicate sequential calls within the same user turn.
+
+    The signature is ``"<name>::<json_args_sorted>"``. Argument ordering
+    is normalized via ``sort_keys=True`` so that logically-identical
+    argument dicts produce the same signature.
+
+    Args:
+        tool_call: A dict with keys ``"name"`` (str) and ``"arguments"``
+            (dict). ``None``/missing values are treated as empty.
+
+    Returns:
+        str: Canonical signature for duplicate detection.
+    """
+    if not isinstance(tool_call, dict):
+        return "::"
+    name = tool_call.get("name") or ""
+    args = tool_call.get("arguments") or {}
+    try:
+        canonical_args = json.dumps(args, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        canonical_args = str(args)
+    return f"{name}::{canonical_args}"
 
 
 def extract_context_from_tool_result(tool_name: str, result: str, context_summary: dict) -> None:
@@ -553,6 +584,10 @@ Do NOT skip this step.
 6. For checkBalance tool results: return ONLY one of these formats with a numeric amount: "₦2015.70", "NGN 2015.70", "N2015.70", or "naira 2015.70".
 7. Never spell out amounts in words (forbidden example: "2 thousand 15.70").
 8. If multiple tool triggers are present in the same user request, you MUST call all required tools (one tool_call per turn) before any final conversational summary.
+9. NEVER call a tool that has ALREADY returned a result in the current conversation with the same arguments. The previous result is still valid - USE it. Re-calling the same tool is forbidden even if you are unsure; if you need confirmation, ask the user instead.
+10. If a tool returns an error (content starting with "Tool error:"), do NOT immediately re-call that same tool and do NOT call a DIFFERENT tool to "recover". Finalize this turn with ONE short conversational sentence telling the user what failed and asking how they'd like to proceed. Then wait for the user's next instruction.
+11. Carry forward parameters you already have (especially `customerNumber`) across EVERY tool call in the same turn. Never drop a required parameter you used successfully earlier.
+12. The "STRICT TOOL TRIGGERS" rule only applies on the FIRST time in a conversation you need that information. If you already have the value from a prior tool result, reuse it instead of calling the tool again.
 """
 
 
@@ -2117,6 +2152,14 @@ async def realtime_non_streaming_endpoint(websocket: WebSocket):
     # enables sequential/multi-intent tool calling and follow-up questions after a tool call.
     current_turn_audio_b64: Optional[str] = None
 
+    # Per-user-turn tool-call guards. These PREVENT sequential tool-call loops
+    # where the model re-emits the same tool call (often as a mis-guided
+    # "recovery" after a DIFFERENT tool returned an error) and also cap the
+    # total number of sequential tool calls in one user turn. Both are reset
+    # at the start of every new user turn (msg_type == "process").
+    tool_call_signatures_this_turn: set = set()
+    tool_calls_this_turn: int = 0
+
     default_prompt = """You are a helpful voice assistant.
 Respond naturally to what the user says.
 If you cannot understand the audio, ask the user to repeat themselves."""
@@ -2347,41 +2390,82 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     )
 
                     if inference_result["tool_call"]:
-                        # We are already inside the tool_result handler, so emitting
-                        # another tool_call here means this is the 2nd (or later)
-                        # tool call in a sequential chain. Send an intermediate
-                        # filler text to the backend so the user hears something
-                        # (via TTS) while we proceed with the next tool call.
-                        # Prefer any text the model produced itself; otherwise
-                        # use a short natural filler phrase.
-                        intermediate_text = (
-                            inference_result["text"] or pick_intermediate_filler()
+                        # Per-turn guards: detect duplicate tool calls (loop) and
+                        # enforce a hard cap on sequential tool calls per user turn.
+                        # If blocked, DO NOT forward the tool call back to the client;
+                        # instead finalize the turn with a conversational reply.
+                        next_signature = make_tool_call_signature(
+                            inference_result["tool_call"]
                         )
-                        await safe_send_json(websocket, {
-                            "type": "response",
-                            "text": intermediate_text,
-                            "is_final": False
-                        })
-                        call_id = str(uuid.uuid4())
-                        pending_tool_calls[call_id] = inference_result["tool_call"].get("name")
-                        append_history(conversation_history, {
-                            "role": "assistant",
-                            "tool_calls": [{
+                        block_reason: Optional[str] = None
+                        if next_signature in tool_call_signatures_this_turn:
+                            block_reason = (
+                                f"duplicate tool call within this turn "
+                                f"({inference_result['tool_call'].get('name')})"
+                            )
+                        elif tool_calls_this_turn >= MAX_TOOL_CALLS_PER_TURN:
+                            block_reason = (
+                                f"tool-call cap reached "
+                                f"({MAX_TOOL_CALLS_PER_TURN}) for this turn"
+                            )
+
+                        if block_reason:
+                            print(f"[tool_guard] Blocking tool call: {block_reason}")
+                            fallback_text = inference_result["text"] or (
+                                "Sorry, I'm having trouble completing that step. "
+                                "Could you let me know how you'd like to proceed?"
+                            )
+                            append_history(conversation_history, {
+                                "role": "assistant",
+                                "content": fallback_text
+                            })
+                            await safe_send_json(websocket, {
+                                "type": "response",
+                                "text": fallback_text,
+                                "is_final": True
+                            })
+                        else:
+                            # This is a genuine 2nd+ tool call in the sequential chain
+                            # (we are inside the tool_result handler). Send an
+                            # intermediate filler utterance so the user hears something
+                            # via TTS while the next tool call is being dispatched.
+                            # Emit it as is_final=True so the backend treats it as a
+                            # complete standalone utterance and renders it immediately
+                            # (streaming is_final=False chunks are typically buffered
+                            # until a final arrives, which would never happen between
+                            # tool calls). The filler is NOT appended to
+                            # conversation_history so the LLM does not "see" it.
+                            intermediate_text = (
+                                inference_result["text"] or pick_intermediate_filler()
+                            )
+                            await safe_send_json(websocket, {
+                                "type": "response",
+                                "text": intermediate_text,
+                                "is_final": True
+                            })
+
+                            call_id = str(uuid.uuid4())
+                            pending_tool_calls[call_id] = inference_result["tool_call"].get("name")
+                            tool_call_signatures_this_turn.add(next_signature)
+                            tool_calls_this_turn += 1
+                            append_history(conversation_history, {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "id": call_id,
+                                    "function": {
+                                        "name": inference_result["tool_call"].get("name"),
+                                        "arguments": inference_result["tool_call"].get("arguments", {})
+                                    }
+                                }]
+                            })
+                            await safe_send_json(websocket, {
+                                "type": "tool_call",
                                 "id": call_id,
                                 "function": {
                                     "name": inference_result["tool_call"].get("name"),
                                     "arguments": inference_result["tool_call"].get("arguments", {})
                                 }
-                            }]
-                        })
-                        await safe_send_json(websocket, {
-                            "type": "tool_call",
-                            "id": call_id,
-                            "function": {
-                                "name": inference_result["tool_call"].get("name"),
-                                "arguments": inference_result["tool_call"].get("arguments", {})
-                            }
-                        })
+                            })
                     elif inference_result["text"]:
                         append_history(conversation_history, {
                             "role": "assistant",
@@ -2445,41 +2529,82 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     )
 
                     if inference_result["tool_call"]:
-                        # We are already inside the tool_result handler, so emitting
-                        # another tool_call here means this is the 2nd (or later)
-                        # tool call in a sequential chain. Send an intermediate
-                        # filler text to the backend so the user hears something
-                        # (via TTS) while we proceed with the next tool call.
-                        # Prefer any text the model produced itself; otherwise
-                        # use a short natural filler phrase.
-                        intermediate_text = (
-                            inference_result["text"] or pick_intermediate_filler()
+                        # Per-turn guards: detect duplicate tool calls (loop) and
+                        # enforce a hard cap on sequential tool calls per user turn.
+                        # If blocked, DO NOT forward the tool call back to the client;
+                        # instead finalize the turn with a conversational reply.
+                        next_signature = make_tool_call_signature(
+                            inference_result["tool_call"]
                         )
-                        await safe_send_json(websocket, {
-                            "type": "response",
-                            "text": intermediate_text,
-                            "is_final": False
-                        })
-                        call_id = str(uuid.uuid4())
-                        pending_tool_calls[call_id] = inference_result["tool_call"].get("name")
-                        append_history(conversation_history, {
-                            "role": "assistant",
-                            "tool_calls": [{
+                        block_reason: Optional[str] = None
+                        if next_signature in tool_call_signatures_this_turn:
+                            block_reason = (
+                                f"duplicate tool call within this turn "
+                                f"({inference_result['tool_call'].get('name')})"
+                            )
+                        elif tool_calls_this_turn >= MAX_TOOL_CALLS_PER_TURN:
+                            block_reason = (
+                                f"tool-call cap reached "
+                                f"({MAX_TOOL_CALLS_PER_TURN}) for this turn"
+                            )
+
+                        if block_reason:
+                            print(f"[tool_guard] Blocking tool call: {block_reason}")
+                            fallback_text = inference_result["text"] or (
+                                "Sorry, I'm having trouble completing that step. "
+                                "Could you let me know how you'd like to proceed?"
+                            )
+                            append_history(conversation_history, {
+                                "role": "assistant",
+                                "content": fallback_text
+                            })
+                            await safe_send_json(websocket, {
+                                "type": "response",
+                                "text": fallback_text,
+                                "is_final": True
+                            })
+                        else:
+                            # This is a genuine 2nd+ tool call in the sequential chain
+                            # (we are inside the tool_result handler). Send an
+                            # intermediate filler utterance so the user hears something
+                            # via TTS while the next tool call is being dispatched.
+                            # Emit it as is_final=True so the backend treats it as a
+                            # complete standalone utterance and renders it immediately
+                            # (streaming is_final=False chunks are typically buffered
+                            # until a final arrives, which would never happen between
+                            # tool calls). The filler is NOT appended to
+                            # conversation_history so the LLM does not "see" it.
+                            intermediate_text = (
+                                inference_result["text"] or pick_intermediate_filler()
+                            )
+                            await safe_send_json(websocket, {
+                                "type": "response",
+                                "text": intermediate_text,
+                                "is_final": True
+                            })
+
+                            call_id = str(uuid.uuid4())
+                            pending_tool_calls[call_id] = inference_result["tool_call"].get("name")
+                            tool_call_signatures_this_turn.add(next_signature)
+                            tool_calls_this_turn += 1
+                            append_history(conversation_history, {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "id": call_id,
+                                    "function": {
+                                        "name": inference_result["tool_call"].get("name"),
+                                        "arguments": inference_result["tool_call"].get("arguments", {})
+                                    }
+                                }]
+                            })
+                            await safe_send_json(websocket, {
+                                "type": "tool_call",
                                 "id": call_id,
                                 "function": {
                                     "name": inference_result["tool_call"].get("name"),
                                     "arguments": inference_result["tool_call"].get("arguments", {})
                                 }
-                            }]
-                        })
-                        await safe_send_json(websocket, {
-                            "type": "tool_call",
-                            "id": call_id,
-                            "function": {
-                                "name": inference_result["tool_call"].get("name"),
-                                "arguments": inference_result["tool_call"].get("arguments", {})
-                            }
-                        })
+                            })
                     elif inference_result["text"]:
                         append_history(conversation_history, {
                             "role": "assistant",
@@ -2541,6 +2666,12 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                 # view across sequential tool calls.
                 current_turn_audio_b64 = audio_b64
 
+                # New user turn starts here: reset the per-turn tool-call guards so
+                # the next chain begins with a clean slate (no stale dedup state
+                # from the previous user request).
+                tool_call_signatures_this_turn.clear()
+                tool_calls_this_turn = 0
+
                 append_history(conversation_history, {
                     "role": "user",
                     "content": "[audio input]",
@@ -2568,6 +2699,13 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             })
                         call_id = str(uuid.uuid4())
                         pending_tool_calls[call_id] = inference_result["tool_call"].get("name")
+                        # Record this first tool call of the turn so the per-turn dedup
+                        # + cap guards (applied on follow-up inferences in tool_result)
+                        # can detect loops that try to re-emit the same call later.
+                        tool_call_signatures_this_turn.add(
+                            make_tool_call_signature(inference_result["tool_call"])
+                        )
+                        tool_calls_this_turn += 1
                         append_history(conversation_history, {
                             "role": "assistant",
                             "tool_calls": [{

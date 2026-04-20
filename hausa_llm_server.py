@@ -29,7 +29,6 @@ import base64
 import json
 import argparse
 import os
-import random
 import re
 import uuid
 import io
@@ -249,34 +248,6 @@ def log_final_prompt(
             slog("prompt", "turns_json (truncated):\n" + turns_json[:cap])
         except (TypeError, ValueError):
             slog("warn", "Could not serialize turns_debug for prompt log")
-
-
-# Short filler phrases spoken to the user right before a *subsequent*
-# tool call in a sequential tool-calling chain. They give audible feedback
-# (via the TTS layer) while the next tool is being dispatched to the
-# backend, so there is no awkward silence between tool calls.
-_INTERMEDIATE_FILLERS = (
-    "One second please, let me check.",
-    "Just a moment, let me look that up.",
-    "Give me a second, I'm checking that for you.",
-    "Alright, one moment while I pull that up.",
-    "Hold on a second, checking that now.",
-)
-
-
-def pick_intermediate_filler() -> str:
-    """
-    Return a short, natural-sounding English filler phrase.
-
-    This is used between sequential tool calls: after the 1st tool
-    completes and the model decides another tool call is still required,
-    we emit this filler text to the client so the user hears something
-    while we proceed with the next tool call.
-
-    Returns:
-        str: A randomly chosen filler phrase.
-    """
-    return random.choice(_INTERMEDIATE_FILLERS)
 
 
 def make_tool_call_signature(tool_call: Dict[str, Any]) -> str:
@@ -2651,24 +2622,15 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                 "is_final": True
                             })
                         else:
-                            # This is a genuine 2nd+ tool call in the sequential chain
-                            # (we are inside the tool_result handler). Send an
-                            # intermediate filler utterance so the user hears something
-                            # via TTS while the next tool call is being dispatched.
-                            # Emit it as is_final=True so the backend treats it as a
-                            # complete standalone utterance and renders it immediately
-                            # (streaming is_final=False chunks are typically buffered
-                            # until a final arrives, which would never happen between
-                            # tool calls). The filler is NOT appended to
-                            # conversation_history so the LLM does not "see" it.
-                            intermediate_text = (
-                                inference_result["text"] or pick_intermediate_filler()
-                            )
-                            await safe_send_json(websocket, {
-                                "type": "response",
-                                "text": intermediate_text,
-                                "is_final": True
-                            })
+                            # If the model emitted non-tool text alongside this
+                            # tool call, surface it. Otherwise send no intermediate
+                            # utterance and let backend handle filler strategy.
+                            if inference_result["text"]:
+                                await safe_send_json(websocket, {
+                                    "type": "response",
+                                    "text": inference_result["text"],
+                                    "is_final": True
+                                })
 
                             call_id = str(uuid.uuid4())
                             pending_tool_calls[call_id] = inference_result["tool_call"].get("name")
@@ -2790,24 +2752,15 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                 "is_final": True
                             })
                         else:
-                            # This is a genuine 2nd+ tool call in the sequential chain
-                            # (we are inside the tool_result handler). Send an
-                            # intermediate filler utterance so the user hears something
-                            # via TTS while the next tool call is being dispatched.
-                            # Emit it as is_final=True so the backend treats it as a
-                            # complete standalone utterance and renders it immediately
-                            # (streaming is_final=False chunks are typically buffered
-                            # until a final arrives, which would never happen between
-                            # tool calls). The filler is NOT appended to
-                            # conversation_history so the LLM does not "see" it.
-                            intermediate_text = (
-                                inference_result["text"] or pick_intermediate_filler()
-                            )
-                            await safe_send_json(websocket, {
-                                "type": "response",
-                                "text": intermediate_text,
-                                "is_final": True
-                            })
+                            # If the model emitted non-tool text alongside this
+                            # tool call, surface it. Otherwise send no intermediate
+                            # utterance and let backend handle filler strategy.
+                            if inference_result["text"]:
+                                await safe_send_json(websocket, {
+                                    "type": "response",
+                                    "text": inference_result["text"],
+                                    "is_final": True
+                                })
 
                             call_id = str(uuid.uuid4())
                             pending_tool_calls[call_id] = inference_result["tool_call"].get("name")

@@ -17,6 +17,11 @@ Features:
 
 Usage:
     python hausa_llm_server.py [--port 8000] [--host 0.0.0.0]
+
+Console logging uses colored tags when stdout is a TTY (disable with NO_COLOR=1).
+Environment: LOG_FULL_PROMPT=1 (default) logs the rendered prompt after the
+tokenizer chat template; LOG_PROMPT_MAX_CHARS (default 20000, 0=no limit);
+LOG_PROMPT_TURNS=1 also dumps structured turns JSON; FORCE_COLOR=1 forces ANSI colors.
 """
 
 import asyncio
@@ -28,6 +33,7 @@ import random
 import re
 import uuid
 import io
+import sys
 import time
 from datetime import datetime, timezone
 from typing import Any, AsyncGenerator, Dict, List, Optional
@@ -53,6 +59,196 @@ GPU_MEMORY_UTILIZATION = float(os.environ.get("GPU_MEMORY_UTILIZATION", "0.90"))
 # over and over after an unrelated tool returns an error).
 MAX_TOOL_CALLS_PER_TURN = int(os.environ.get("MAX_TOOL_CALLS_PER_TURN", "6"))
 DEFAULT_ASSISTANT_GREETING = "Hello and welcome to MTN Nigeria! My name is Zigi. How may I help you today?"
+
+# Console logging: set LOG_FULL_PROMPT=0 to disable dumping the rendered prompt.
+# LOG_PROMPT_MAX_CHARS=0 means no truncation (default 20000). NO_COLOR=1 disables ANSI.
+
+
+def _env_flag(name: str, default: str = "0") -> bool:
+    """
+    Return True if the environment variable is set to a truthy string.
+
+    Truthy values (case-insensitive): ``1``, ``true``, ``yes``, ``on``.
+
+    Args:
+        name: Environment variable name.
+        default: Default string when the variable is unset.
+
+    Returns:
+        bool: Whether the flag is considered enabled.
+    """
+    raw = os.environ.get(name, default)
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _use_ansi_colors() -> bool:
+    """
+    Return whether ANSI color escape codes should be written to stdout.
+
+    Respects https://no-color.org/ via ``NO_COLOR``. Honors ``FORCE_COLOR``
+    to enable colors even when stdout is not a TTY (e.g. some CI logs).
+
+    Returns:
+        bool: True if colors should be used.
+    """
+    if os.environ.get("NO_COLOR", "").strip():
+        return False
+    if _env_flag("FORCE_COLOR", "0"):
+        return True
+    try:
+        return sys.stdout.isatty()
+    except Exception:
+        return False
+
+
+class _Ansi:
+    """Minimal ANSI SGR codes for readable server logs."""
+
+    RESET = "\033[0m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    GRAY = "\033[90m"
+    RED = "\033[91m"
+    GREEN = "\033[92m"
+    YELLOW = "\033[93m"
+    BLUE = "\033[94m"
+    MAGENTA = "\033[95m"
+    CYAN = "\033[96m"
+    WHITE = "\033[97m"
+
+
+_TAG_LABELS = {
+    "startup": "STARTUP",
+    "history": "HISTORY",
+    "timing": "TIMING",
+    "tool": "TOOL",
+    "tool_parse": "TOOL_PARSE",
+    "validate": "VALIDATE",
+    "type_coerce": "TYPE_COERCE",
+    "context": "CONTEXT",
+    "transcribe": "TRANSCRIBE",
+    "stage": "STAGE",
+    "ws": "WS",
+    "prompt": "PROMPT",
+    "warn": "WARN",
+    "error": "ERROR",
+    "inference": "INFERENCE",
+    "tool_guard": "TOOL_GUARD",
+    "gen": "GEN",
+    "audio": "AUDIO",
+    "summary": "SUMMARY",
+    "config": "CONFIG",
+}
+
+_TAG_COLORS = {
+    "startup": _Ansi.GREEN,
+    "history": _Ansi.CYAN,
+    "timing": _Ansi.YELLOW + _Ansi.BOLD,
+    "tool": _Ansi.MAGENTA,
+    "tool_parse": _Ansi.MAGENTA,
+    "validate": _Ansi.MAGENTA,
+    "type_coerce": _Ansi.MAGENTA,
+    "context": _Ansi.BLUE,
+    "transcribe": _Ansi.BLUE,
+    "stage": _Ansi.WHITE + _Ansi.BOLD,
+    "ws": _Ansi.GRAY,
+    "prompt": _Ansi.MAGENTA + _Ansi.BOLD,
+    "warn": _Ansi.YELLOW,
+    "error": _Ansi.RED + _Ansi.BOLD,
+    "inference": _Ansi.RED,
+    "tool_guard": _Ansi.YELLOW + _Ansi.BOLD,
+    "gen": _Ansi.GRAY,
+    "audio": _Ansi.CYAN,
+    "summary": _Ansi.CYAN,
+    "config": _Ansi.GREEN,
+}
+
+
+def slog(category: str, message: str) -> None:
+    """
+    Print one timestamped log line with a colored category tag.
+
+    Categories map to ``_TAG_LABELS`` / ``_TAG_COLORS``. Unknown categories
+    still print with a generic uppercase tag.
+
+    Args:
+        category: Logical channel name (e.g. ``"history"``, ``"timing"``).
+        message: Human-readable message body (no trailing newline required).
+    """
+    label = _TAG_LABELS.get(category, category.upper()[:12])
+    ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    if _use_ansi_colors():
+        color = _TAG_COLORS.get(category, _Ansi.WHITE)
+        print(
+            f"{_Ansi.DIM}{ts} UTC{_Ansi.RESET} "
+            f"{color}{_Ansi.BOLD}[{label}]{_Ansi.RESET} {message}"
+        )
+    else:
+        print(f"{ts} UTC [{label}] {message}")
+
+
+def log_final_prompt(
+    label: str,
+    prompt: str,
+    *,
+    request_id: Optional[str] = None,
+    turns_debug: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    """
+    Log the final string prompt passed to vLLM (after ``apply_chat_template``).
+
+    Controlled by ``LOG_FULL_PROMPT`` (default ``1`` / on). Set ``LOG_FULL_PROMPT=0``
+    to disable. Long prompts are truncated to ``LOG_PROMPT_MAX_CHARS`` characters
+    (default ``20000``); set ``LOG_PROMPT_MAX_CHARS=0`` for no limit.
+
+    When ``LOG_PROMPT_TURNS=1``, also logs ``turns_debug`` as JSON (truncated to the
+    same max length) for structural debugging.
+
+    Args:
+        label: Short path label (e.g. ``"audio+history"``, ``"text+history"``).
+        prompt: Rendered prompt string from the tokenizer chat template.
+        request_id: Optional id to correlate with ``[TIMING]`` lines.
+        turns_debug: Optional structured messages before template rendering.
+    """
+    if not _env_flag("LOG_FULL_PROMPT", "1"):
+        return
+    raw_max = os.environ.get("LOG_PROMPT_MAX_CHARS", "0")
+    try:
+        max_c = int(raw_max)
+    except ValueError:
+        max_c = 20000
+
+    total_len = len(prompt)
+    if max_c == 0:
+        body = prompt
+        truncated = False
+    else:
+        body = prompt[:max_c]
+        truncated = total_len > max_c
+
+    meta_parts = [f"path={label}", f"chars={total_len}"]
+    if request_id:
+        meta_parts.append(f"request_id={request_id}")
+    if truncated:
+        meta_parts.append(f"showing_first={max_c}")
+    meta = " ".join(meta_parts)
+
+    slog("prompt", f"{'═' * 12} final prompt {meta} {'═' * 12}")
+    if _use_ansi_colors():
+        for line in body.split("\n"):
+            print(f"{_Ansi.DIM}{line}{_Ansi.RESET}")
+    else:
+        print(body)
+
+    if turns_debug and _env_flag("LOG_PROMPT_TURNS", "0"):
+        try:
+            turns_json = json.dumps(turns_debug, ensure_ascii=False, indent=2)
+            cap = max_c if max_c > 0 else len(turns_json)
+            slog("prompt", "turns_json (truncated):\n" + turns_json[:cap])
+        except (TypeError, ValueError):
+            slog("warn", "Could not serialize turns_debug for prompt log")
 
 
 # Short filler phrases spoken to the user right before a *subsequent*
@@ -160,7 +356,7 @@ def extract_context_from_tool_result(tool_name: str, result: str, context_summar
         # Don't store KB results - they're already contextual
         pass
     
-    print(f"[context] Updated from {tool_name}: {list(context_summary.keys())}")
+    slog("context", f"Updated from {tool_name}: {list(context_summary.keys())}")
 
 
 def build_context_injection(context_summary: dict) -> str:
@@ -297,11 +493,11 @@ async def init_models():
     
     start = time.time()
     
-    print(f"[{time.time()-start:.1f}s] Loading tokenizer...")
+    slog("startup", f"+{time.time()-start:.1f}s Loading tokenizer...")
     tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, trust_remote_code=True)
-    print(f"[{time.time()-start:.1f}s] Tokenizer loaded!")
+    slog("startup", f"+{time.time()-start:.1f}s Tokenizer loaded!")
     
-    print(f"[{time.time()-start:.1f}s] Initializing AsyncLLMEngine ({MODEL_NAME} on {N_GPU}x GPUs)...")
+    slog("startup", f"+{time.time()-start:.1f}s Initializing AsyncLLMEngine ({MODEL_NAME} on {N_GPU}x GPUs)...")
     
     engine_args = AsyncEngineArgs(
         model=MODEL_NAME,
@@ -315,7 +511,7 @@ async def init_models():
         enforce_eager=True,  # Prevent CUDA graph hangs with TP
     )
     engine = AsyncLLMEngine.from_engine_args(engine_args)
-    print(f"[{time.time()-start:.1f}s] AsyncLLMEngine loaded!")
+    slog("startup", f"+{time.time()-start:.1f}s AsyncLLMEngine loaded!")
     
     default_sampling_params = SamplingParams(
         temperature=0.7,
@@ -347,11 +543,12 @@ async def init_models():
                 max_tokens=8,
             )
             warmup_request_id = f"warmup-{uuid.uuid4()}"
+            log_final_prompt("warmup_llm", warmup_prompt, request_id=warmup_request_id, turns_debug=warmup_turns)
             async for _ in engine.generate(warmup_prompt, warmup_params, warmup_request_id):
                 pass
-            print(f"[{time.time()-start:.1f}s] LLM warmup generation complete")
+            slog("startup", f"+{time.time()-start:.1f}s LLM warmup generation complete")
         except Exception as warmup_error:
-            print(f"[{time.time()-start:.1f}s] LLM warmup skipped (non-fatal): {warmup_error}")
+            slog("startup", f"+{time.time()-start:.1f}s LLM warmup skipped (non-fatal): {warmup_error}")
 
     async def warmup_audio_generation() -> None:
         """
@@ -364,7 +561,7 @@ async def init_models():
         try:
             hello_wav_path = os.path.join(os.path.dirname(__file__), "hello.wav")
             if not os.path.exists(hello_wav_path):
-                print(f"[{time.time()-start:.1f}s] Audio warmup skipped: hello.wav not found")
+                slog("startup", f"+{time.time()-start:.1f}s Audio warmup skipped: hello.wav not found")
                 return
 
             with open(hello_wav_path, "rb") as audio_file:
@@ -376,26 +573,30 @@ async def init_models():
                 if chunk:
                     first_chunk = chunk
                     break
-            print(
-                f"[{time.time()-start:.1f}s] Audio warmup complete"
-                f"{': ' + first_chunk[:40] if first_chunk else ''}"
+            slog(
+                "startup",
+                f"+{time.time()-start:.1f}s Audio warmup complete"
+                f"{': ' + first_chunk[:40] if first_chunk else ''}",
             )
         except Exception as warmup_error:
-            print(f"[{time.time()-start:.1f}s] Audio warmup skipped (non-fatal): {warmup_error}")
+            slog("startup", f"+{time.time()-start:.1f}s Audio warmup skipped (non-fatal): {warmup_error}")
 
     await warmup_first_generation()
     await warmup_audio_generation()
     
-    print(f"[{time.time()-start:.1f}s] Loading Whisper model: {WHISPER_MODEL}...")
+    slog("startup", f"+{time.time()-start:.1f}s Loading Whisper model: {WHISPER_MODEL}...")
     whisper = WhisperModel(
         WHISPER_MODEL,
         device="cpu",
         compute_type="int8",
         num_workers=4,
     )
-    print(f"[{time.time()-start:.1f}s] Whisper loaded on CPU")
+    slog("startup", f"+{time.time()-start:.1f}s Whisper loaded on CPU")
     
-    print(f"[{time.time()-start:.1f}s] ✓ Ready: {MODEL_NAME} on {N_GPU}x GPUs with AsyncLLMEngine (streaming enabled)")
+    slog(
+        "startup",
+        f"+{time.time()-start:.1f}s Ready: {MODEL_NAME} on {N_GPU}x GPUs with AsyncLLMEngine (streaming enabled)",
+    )
 
 
 async def safe_send_json(websocket: WebSocket, data: dict) -> bool:
@@ -649,10 +850,10 @@ def parse_tool_call(text):
             parsed = json.loads(match.group(0))
             normalized = _normalize_tool_payload(parsed)
             if normalized:
-                print(f"[tool_parse] JSON format success: {normalized['name']} with args {normalized['arguments']}")
+                slog("tool_parse", f"JSON format success: {normalized['name']} with args {normalized['arguments']}")
                 return normalized
         except json.JSONDecodeError as e:
-            print(f"[tool_parse] JSON format decode failed: {e}, text: {match.group(0)[:100]}")
+            slog("tool_parse", f"JSON format decode failed: {e}, text: {match.group(0)[:100]}")
     
     # Strategy 2 (LEGACY): <tool>...</tool> format
     tool_tag_pattern = r'<tool>\s*(\{.*\})\s*</tool>'
@@ -662,10 +863,10 @@ def parse_tool_call(text):
             parsed = json.loads(match.group(1))
             normalized = _normalize_tool_payload(parsed)
             if normalized:
-                print(f"[tool_parse] XML tag format success: {normalized['name']} with args {normalized['arguments']}")
+                slog("tool_parse", f"XML tag format success: {normalized['name']} with args {normalized['arguments']}")
                 return normalized
         except json.JSONDecodeError as e:
-            print(f"[tool_parse] XML tag format decode failed: {e}, text: {match.group(1)[:100]}")
+            slog("tool_parse", f"XML tag format decode failed: {e}, text: {match.group(1)[:100]}")
     
     # Strategy 3 (FALLBACK): Any JSON object with recognizable tool fields
     json_candidates = re.findall(r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)?\}', text)
@@ -674,7 +875,7 @@ def parse_tool_call(text):
             parsed = json.loads(candidate)
             normalized = _normalize_tool_payload(parsed)
             if normalized:
-                print(f"[tool_parse] Raw JSON fallback success: {normalized['name']}")
+                slog("tool_parse", f"Raw JSON fallback success: {normalized['name']}")
                 return normalized
         except json.JSONDecodeError:
             continue
@@ -728,20 +929,20 @@ def coerce_arg_types(args: dict, tool_schema: dict) -> dict:
         if expected_type == "number" and isinstance(value, str):
             try:
                 coerced[key] = float(value) if '.' in value else int(value)
-                print(f"[type_coerce] {key}: '{value}' (str) -> {coerced[key]} (number)")
+                slog("type_coerce", f"{key}: '{value}' (str) -> {coerced[key]} (number)")
             except ValueError:
-                print(f"[type_coerce] Failed to convert {key}='{value}' to number")
+                slog("type_coerce", f"Failed to convert {key}='{value}' to number")
         
         elif expected_type == "integer" and isinstance(value, str):
             try:
                 coerced[key] = int(float(value))  # Handle "7.0" -> 7
-                print(f"[type_coerce] {key}: '{value}' (str) -> {coerced[key]} (int)")
+                slog("type_coerce", f"{key}: '{value}' (str) -> {coerced[key]} (int)")
             except ValueError:
-                print(f"[type_coerce] Failed to convert {key}='{value}' to integer")
+                slog("type_coerce", f"Failed to convert {key}='{value}' to integer")
         
         elif expected_type == "boolean" and isinstance(value, str):
             coerced[key] = value.lower() in ("true", "1", "yes")
-            print(f"[type_coerce] {key}: '{value}' (str) -> {coerced[key]} (bool)")
+            slog("type_coerce", f"{key}: '{value}' (str) -> {coerced[key]} (bool)")
     
     return coerced
 
@@ -765,7 +966,7 @@ def validate_tool_call(tool_call, available_tools):
     tool_def = next((t for t in available_tools if t["name"] == tool_name), None)
     
     if not tool_def:
-        print(f"[validate] Tool '{tool_name}' not in available tools")
+        slog("validate", f"Tool '{tool_name}' not in available tools")
         return False, f"Unknown tool: {tool_name}", None
     
     # Check required parameters
@@ -774,14 +975,14 @@ def validate_tool_call(tool_call, available_tools):
     missing = [r for r in required if r not in args]
     
     if missing:
-        print(f"[validate] Tool '{tool_name}' missing required params: {missing}")
+        slog("validate", f"Tool '{tool_name}' missing required params: {missing}")
         # Try to fill with defaults if available
         properties = tool_def.get("parameters", {}).get("properties", {})
         for param in missing:
             default = properties.get(param, {}).get("default")
             if default is not None:
                 args[param] = default
-                print(f"[validate] Filled missing param '{param}' with default: {default}")
+                slog("validate", f"Filled missing param '{param}' with default: {default}")
         
         # Re-check after defaults
         still_missing = [r for r in required if r not in args]
@@ -796,7 +997,7 @@ def validate_tool_call(tool_call, available_tools):
         "arguments": coerced_args
     }
     
-    print(f"[validate] Tool call validated: {tool_name} with args {coerced_args}")
+    slog("validate", f"Tool call validated: {tool_name} with args {coerced_args}")
     return True, None, coerced_tool_call
 
 
@@ -907,7 +1108,7 @@ async def transcribe_and_notify(
         os.unlink(temp_path)
         
         t_transcribe_ms = (time.perf_counter() - t_start) * 1000.0
-        print(f"[transcription] Completed in {t_transcribe_ms:.0f}ms: '{transcription['text'][:80]}...'")
+        slog("transcribe", f"Completed in {t_transcribe_ms:.0f}ms: '{transcription['text'][:80]}...'")
         
         # Send transcript to client (for UI display / DB logging)
         await safe_send_json(websocket, {
@@ -924,15 +1125,15 @@ async def transcribe_and_notify(
             if msg.get("role") == "user" and msg.get("audio_b64") == audio_b64:
                 old_content = msg["content"]
                 msg["content"] = transcription["text"]
-                print(f"[transcription] Updated history entry: '{old_content}' -> '{transcription['text'][:50]}...'")
+                slog("transcribe", f"Updated history entry: '{old_content}' -> '{transcription['text'][:50]}...'")
                 updated = True
                 break
         
         if not updated:
-            print(f"[transcription] WARNING: Could not find matching history entry to update")
+            slog("warn", "Transcription: could not find matching history entry to update")
                 
     except Exception as e:
-        print(f"Background transcription error: {e}")
+        slog("error", f"Background transcription error: {e}")
 
 
 async def stream_inference_with_history(
@@ -960,7 +1161,7 @@ async def stream_inference_with_history(
         if role == "user":
             # Skip if content is just placeholder or audio marker
             if not content or content in ("[audio input]", "<|audio|>"):
-                print(f"[history] Skipping user turn (no transcript yet): {content[:30] if content else 'empty'}...")
+                slog("history", f"Skipping user turn (no transcript yet): {content[:30] if content else 'empty'}...")
                 continue
             turns.append({"role": "user", "content": content})
             included_turns.append(f"user: {content[:50]}...")
@@ -971,7 +1172,7 @@ async def stream_inference_with_history(
                 # Replace previous assistant turn with this one (keep most recent)
                 turns.pop()
                 included_turns.pop()
-                print(f"[history] Replacing previous assistant turn with more recent one")
+                slog("history", "Replacing previous assistant turn with more recent one")
             if msg.get("tool_calls"):
                 tool_call = msg["tool_calls"][0]["function"]
                 turns.append({
@@ -993,7 +1194,10 @@ async def stream_inference_with_history(
             included_turns.append(f"tool({tool_name}): {result[:30]}...")
             last_role = "tool"
     
-    print(f"[history] Building prompt with {len(included_turns)} turns from {len(history_messages)} in history: {included_turns}")
+    slog(
+        "history",
+        f"Building prompt with {len(included_turns)} turns from {len(history_messages)} in history: {included_turns}",
+    )
     
     t_prompt0 = time.perf_counter()
     prompt = tokenizer.apply_chat_template(
@@ -1004,6 +1208,8 @@ async def stream_inference_with_history(
     t_prompt_ms = (time.perf_counter() - t_prompt0) * 1000.0
     
     request_id = str(uuid.uuid4())
+    log_final_prompt("text+history", prompt, request_id=request_id, turns_debug=turns)
+
     prev_text = ""
     t_gen0 = time.perf_counter()
     first_token_logged = False
@@ -1019,7 +1225,10 @@ async def stream_inference_with_history(
                 if clean_delta:
                     if not first_token_logged:
                         ttfb_ms = (time.perf_counter() - t_gen0) * 1000.0
-                        print(f"[timing][{request_id}] prompt_build_ms={t_prompt_ms:.1f} ttfb_ms={ttfb_ms:.1f}")
+                        slog(
+                            "timing",
+                            f"[{request_id}] prompt_build_ms={t_prompt_ms:.1f} ttfb_ms={ttfb_ms:.1f}",
+                        )
                         first_token_logged = True
                     yield clean_delta
                 prev_text = current_text
@@ -1070,7 +1279,10 @@ async def stream_inference_with_audio(
 ) -> AsyncGenerator[str, None]:
     """Stream inference from audio input using vLLM multimodal with TRUE streaming."""
     audio_array, sr, audio_load_ms = _load_audio_16khz_mono_from_wav_b64(audio_b64)
-    print(f"Audio loaded: shape={audio_array.shape}, duration={len(audio_array)/sr:.2f}s, load_ms={audio_load_ms:.1f}")
+    slog(
+        "audio",
+        f"shape={audio_array.shape}, duration={len(audio_array)/sr:.2f}s, load_ms={audio_load_ms:.1f}",
+    )
     
     turns = [
         {"role": "system", "content": system_prompt},
@@ -1092,6 +1304,7 @@ async def stream_inference_with_audio(
     }
     
     request_id = str(uuid.uuid4())
+    log_final_prompt("audio_only", prompt, request_id=request_id, turns_debug=turns)
     prev_text = ""
     t_gen0 = time.perf_counter()
     first_token_logged = False
@@ -1107,15 +1320,16 @@ async def stream_inference_with_audio(
                 if clean_delta:
                     if not first_token_logged:
                         ttfb_ms = (time.perf_counter() - t_gen0) * 1000.0
-                        print(
-                            f"[timing][{request_id}] audio_load_ms={audio_load_ms:.1f} "
-                            f"prompt_build_ms={t_prompt_ms:.1f} ttfb_ms={ttfb_ms:.1f}"
+                        slog(
+                            "timing",
+                            f"[{request_id}] audio_load_ms={audio_load_ms:.1f} "
+                            f"prompt_build_ms={t_prompt_ms:.1f} ttfb_ms={ttfb_ms:.1f}",
                         )
                         first_token_logged = True
                     yield clean_delta
                 prev_text = current_text
     
-    print(f"Generation complete: '{prev_text[:100]}...'")
+    slog("gen", f"Generation complete: '{prev_text[:100]}...'")
 
 
 async def stream_inference_with_audio_and_history(
@@ -1126,8 +1340,11 @@ async def stream_inference_with_audio_and_history(
 ) -> AsyncGenerator[str, None]:
     """Stream inference with conversation history AND new audio with TRUE streaming."""
     audio_array, sr, audio_load_ms = _load_audio_16khz_mono_from_wav_b64(audio_b64)
-    print(f"Audio loaded (with history): shape={audio_array.shape}, duration={len(audio_array)/sr:.2f}s, load_ms={audio_load_ms:.1f}")
-    print(f"Conversation history: {len(conversation_history)} turns")
+    slog(
+        "audio",
+        f"(with history) shape={audio_array.shape}, duration={len(audio_array)/sr:.2f}s, load_ms={audio_load_ms:.1f}",
+    )
+    slog("history", f"Conversation history: {len(conversation_history)} turns")
     
     # Inject context summary into system prompt
     effective_prompt = system_prompt
@@ -1135,7 +1352,7 @@ async def stream_inference_with_audio_and_history(
         context_injection = build_context_injection(context_summary)
         if context_injection:
             effective_prompt = system_prompt + context_injection
-            print(f"[context] Injected: {list(context_summary.keys())}")
+            slog("context", f"Injected: {list(context_summary.keys())}")
     
     turns = [{"role": "system", "content": effective_prompt}]
     
@@ -1150,7 +1367,7 @@ async def stream_inference_with_audio_and_history(
         if role == "user":
             # Skip if content is just placeholder or audio marker
             if not content or content in ("[audio input]", "<|audio|>"):
-                print(f"[history] Skipping user turn (no transcript yet): {content[:30] if content else 'empty'}...")
+                slog("history", f"Skipping user turn (no transcript yet): {content[:30] if content else 'empty'}...")
                 continue
             turns.append({"role": "user", "content": content})
             included_turns.append(f"user: {content[:50]}...")
@@ -1161,7 +1378,7 @@ async def stream_inference_with_audio_and_history(
                 # Replace previous assistant turn with this one (keep most recent)
                 turns.pop()
                 included_turns.pop()
-                print(f"[history] Replacing previous assistant turn with more recent one")
+                slog("history", "Replacing previous assistant turn with more recent one")
             if msg.get("tool_calls"):
                 tool_call = msg["tool_calls"][0]["function"]
                 turns.append({
@@ -1183,7 +1400,10 @@ async def stream_inference_with_audio_and_history(
             included_turns.append(f"tool({tool_name}): {result[:30]}...")
             last_role = "tool"
     
-    print(f"[history] Building prompt with {len(included_turns)} turns from {len(history_messages)} in history: {included_turns}")
+    slog(
+        "history",
+        f"Building prompt with {len(included_turns)} turns from {len(history_messages)} in history: {included_turns}",
+    )
     
     turns.append({"role": "user", "content": "<|audio|>"})
     
@@ -1202,6 +1422,8 @@ async def stream_inference_with_audio_and_history(
     }
     
     request_id = str(uuid.uuid4())
+    log_final_prompt("audio+history", prompt, request_id=request_id, turns_debug=turns)
+
     prev_text = ""
     t_gen0 = time.perf_counter()
     first_token_logged = False
@@ -1217,15 +1439,16 @@ async def stream_inference_with_audio_and_history(
                 if clean_delta:
                     if not first_token_logged:
                         ttfb_ms = (time.perf_counter() - t_gen0) * 1000.0
-                        print(
-                            f"[timing][{request_id}] audio_load_ms={audio_load_ms:.1f} "
-                            f"prompt_build_ms={t_prompt_ms:.1f} ttfb_ms={ttfb_ms:.1f}"
+                        slog(
+                            "timing",
+                            f"[{request_id}] audio_load_ms={audio_load_ms:.1f} "
+                            f"prompt_build_ms={t_prompt_ms:.1f} ttfb_ms={ttfb_ms:.1f}",
                         )
                         first_token_logged = True
                     yield clean_delta
                 prev_text = current_text
     
-    print(f"Generation with history complete: '{prev_text}...'")
+    slog("gen", f"Generation with history complete: '{prev_text}...'")
 
 
 async def generate_text_completion_from_turns(
@@ -1254,6 +1477,8 @@ async def generate_text_completion_from_turns(
     t_prompt_ms = (time.perf_counter() - t_prompt0) * 1000.0
 
     request_id = str(uuid.uuid4())
+    log_final_prompt("summary", prompt, request_id=request_id, turns_debug=turns)
+
     prev_text = ""
     t_gen0 = time.perf_counter()
     first_token_logged = False
@@ -1267,9 +1492,10 @@ async def generate_text_completion_from_turns(
                 if clean_delta:
                     if not first_token_logged:
                         ttfb_ms = (time.perf_counter() - t_gen0) * 1000.0
-                        print(
-                            f"[timing][summary][{request_id}] prompt_build_ms={t_prompt_ms:.1f} "
-                            f"ttfb_ms={ttfb_ms:.1f}"
+                        slog(
+                            "timing",
+                            f"[summary][{request_id}] prompt_build_ms={t_prompt_ms:.1f} "
+                            f"ttfb_ms={ttfb_ms:.1f}",
                         )
                         first_token_logged = True
                 prev_text = current_text
@@ -1403,7 +1629,7 @@ async def summarize_call(request: SummaryRequestModel):
         text = await generate_text_completion_from_turns(turns, summary_params)
         text = strip_thinking(text).strip()
     except Exception as e:
-        print(f"Summary inference error: {e}")
+        slog("inference", f"Summary inference error: {e}")
         import traceback
 
         traceback.print_exc()
@@ -1476,14 +1702,14 @@ If you cannot understand the audio, ask the user to repeat themselves."""
         nonlocal system_prompt, tools, transcription_language, current_stage, current_turn_audio_b64
         
         current_stage["id"] += 1
-        print(f"Transitioning to stage {current_stage['id']}")
+        slog("stage", f"Transitioning to stage {current_stage['id']}")
         
         if "systemPrompt" in stage_config:
             agent_prompt = stage_config["systemPrompt"]
             system_prompt = BASE_SYSTEM_INSTRUCTIONS + agent_prompt + build_tool_prompt(tools)
             current_stage["system_prompt"] = system_prompt
             current_stage["agent_prompt"] = agent_prompt
-            print(f"Stage {current_stage['id']}: Updated system prompt")
+            slog("stage", f"Stage {current_stage['id']}: Updated system prompt")
         
         if "selectedTools" in stage_config or "tools" in stage_config:
             new_tools = stage_config.get("selectedTools", stage_config.get("tools", []))
@@ -1491,16 +1717,16 @@ If you cannot understand the audio, ask the user to repeat themselves."""
             agent_prompt = current_stage.get("agent_prompt", default_prompt)
             system_prompt = BASE_SYSTEM_INSTRUCTIONS + agent_prompt + build_tool_prompt(tools)
             current_stage["tools"] = tools
-            print(f"Stage {current_stage['id']}: Updated tools ({len(tools)} tools)")
+            slog("stage", f"Stage {current_stage['id']}: Updated tools ({len(tools)} tools)")
         
         if "languageHint" in stage_config:
             transcription_language = stage_config["languageHint"]
             current_stage["language"] = transcription_language
-            print(f"Stage {current_stage['id']}: Updated language to {transcription_language}")
+            slog("stage", f"Stage {current_stage['id']}: Updated language to {transcription_language}")
         
         if "voice" in stage_config:
             current_stage["voice"] = stage_config["voice"]
-            print(f"Stage {current_stage['id']}: Voice changed to {stage_config['voice']}")
+            slog("stage", f"Stage {current_stage['id']}: Voice changed to {stage_config['voice']}")
         
         if "initialMessages" in stage_config:
             conversation_history.clear()
@@ -1513,7 +1739,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     "content": msg.get("text", ""),
                     "timestamp": msg.get("timestamp"),
                 })
-            print(f"Stage {current_stage['id']}: Reset history with {len(stage_config['initialMessages'])} messages")
+            slog("stage", f"Stage {current_stage['id']}: Reset history with {len(stage_config['initialMessages'])} messages")
         
         return current_stage
     
@@ -1533,9 +1759,9 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                 current_stage["agent_prompt"] = agent_prompt
                 system_prompt = BASE_SYSTEM_INSTRUCTIONS + agent_prompt + build_tool_prompt(tools)
                 
-                print(f"Config received: {len(tools)} tools, language={transcription_language}")
+                slog("config", f"Received: {len(tools)} tools, language={transcription_language}")
                 if tools:
-                    print(f"Tools registered: {[t.get('name') for t in tools]}")
+                    slog("config", f"Tools registered: {[t.get('name') for t in tools]}")
                 
                 session_id = message.get("session_id") or message.get("call_id") or session_id
                 incoming_history_raw = message.get("conversation_history")
@@ -1636,7 +1862,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     })
                 
                 if response_type == "new-stage" and stage_config:
-                    print(f"Stage change triggered by tool result")
+                    slog("stage", "Stage change triggered by tool result")
                     new_stage = apply_new_stage(stage_config)
                     
                     await websocket.send_json({
@@ -1704,7 +1930,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                 is_valid, error, coerced_tool_call = validate_tool_call(tool_call, tools)
                                 if is_valid:
                                     tool_call_found = coerced_tool_call
-                                    print(f"[tool] Found valid tool call after stage change: {coerced_tool_call}")
+                                    slog("tool", f"Found valid tool call after stage change: {coerced_tool_call}")
                                     break
                         
                         # Stream text to client, holding back potential tool payload
@@ -1822,7 +2048,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                 is_valid, error, coerced_tool_call = validate_tool_call(tool_call, tools)
                                 if is_valid:
                                     tool_call_found = coerced_tool_call
-                                    print(f"[tool] Found valid tool call after tool result: {coerced_tool_call}")
+                                    slog("tool", f"Found valid tool call after tool result: {coerced_tool_call}")
                                     break
                         
                         # Stream text to client, holding back potential tool payload
@@ -1965,10 +2191,10 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                 is_valid, error, coerced_tool_call = validate_tool_call(tool_call, tools)
                                 if is_valid:
                                     tool_call_found = coerced_tool_call
-                                    print(f"[tool] Found valid tool call in accumulated response: {coerced_tool_call}")
+                                    slog("tool", f"Found valid tool call in accumulated response: {coerced_tool_call}")
                                     break
                                 else:
-                                    print(f"[tool] Invalid tool call: {error}")
+                                    slog("tool", f"Invalid tool call: {error}")
                         
                         # Stream text to client, but hold back potential tool call text
                         tool_start = find_tool_payload_start(full_response)
@@ -2020,7 +2246,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         })
                     
                 except Exception as e:
-                    print(f"Inference error: {e}")
+                    slog("inference", f"Inference error: {e}")
                     import traceback
                     traceback.print_exc()
                     # Only send error if WebSocket is still connected
@@ -2066,10 +2292,10 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     break
     
     except WebSocketDisconnect:
-        print("WebSocket disconnected")
+        slog("ws", "WebSocket disconnected")
         await persist_final_history(session_id, conversation_history)
     except Exception as e:
-        print(f"WebSocket error: {e}")
+        slog("ws", f"WebSocket error: {e}")
         import traceback
         traceback.print_exc()
         await persist_final_history(session_id, conversation_history)
@@ -2107,9 +2333,9 @@ async def run_non_streaming_turn(
                 is_valid, error, coerced_tool_call = validate_tool_call(tool_call, tools)
                 if is_valid:
                     tool_call_found = coerced_tool_call
-                    print(f"[tool] Found valid tool call in non-streaming response: {coerced_tool_call}")
+                    slog("tool", f"Found valid tool call in non-streaming response: {coerced_tool_call}")
                     break
-                print(f"[tool] Invalid tool call in non-streaming response: {error}")
+                slog("tool", f"Invalid tool call in non-streaming response: {error}")
 
     tool_start = find_tool_payload_start(full_response)
     safe_text = full_response[:tool_start] if tool_start >= 0 else full_response
@@ -2179,14 +2405,14 @@ If you cannot understand the audio, ask the user to repeat themselves."""
         nonlocal system_prompt, tools, transcription_language, current_stage, current_turn_audio_b64
 
         current_stage["id"] += 1
-        print(f"Transitioning to stage {current_stage['id']}")
+        slog("stage", f"Transitioning to stage {current_stage['id']}")
 
         if "systemPrompt" in stage_config:
             agent_prompt = stage_config["systemPrompt"]
             system_prompt = BASE_SYSTEM_INSTRUCTIONS + agent_prompt + build_tool_prompt(tools)
             current_stage["system_prompt"] = system_prompt
             current_stage["agent_prompt"] = agent_prompt
-            print(f"Stage {current_stage['id']}: Updated system prompt")
+            slog("stage", f"Stage {current_stage['id']}: Updated system prompt")
 
         if "selectedTools" in stage_config or "tools" in stage_config:
             new_tools = stage_config.get("selectedTools", stage_config.get("tools", []))
@@ -2194,16 +2420,16 @@ If you cannot understand the audio, ask the user to repeat themselves."""
             agent_prompt = current_stage.get("agent_prompt", default_prompt)
             system_prompt = BASE_SYSTEM_INSTRUCTIONS + agent_prompt + build_tool_prompt(tools)
             current_stage["tools"] = tools
-            print(f"Stage {current_stage['id']}: Updated tools ({len(tools)} tools)")
+            slog("stage", f"Stage {current_stage['id']}: Updated tools ({len(tools)} tools)")
 
         if "languageHint" in stage_config:
             transcription_language = stage_config["languageHint"]
             current_stage["language"] = transcription_language
-            print(f"Stage {current_stage['id']}: Updated language to {transcription_language}")
+            slog("stage", f"Stage {current_stage['id']}: Updated language to {transcription_language}")
 
         if "voice" in stage_config:
             current_stage["voice"] = stage_config["voice"]
-            print(f"Stage {current_stage['id']}: Voice changed to {stage_config['voice']}")
+            slog("stage", f"Stage {current_stage['id']}: Voice changed to {stage_config['voice']}")
 
         if "initialMessages" in stage_config:
             conversation_history.clear()
@@ -2216,7 +2442,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     "content": msg.get("text", ""),
                     "timestamp": msg.get("timestamp"),
                 })
-            print(f"Stage {current_stage['id']}: Reset history with {len(stage_config['initialMessages'])} messages")
+            slog("stage", f"Stage {current_stage['id']}: Reset history with {len(stage_config['initialMessages'])} messages")
 
         return current_stage
 
@@ -2236,9 +2462,9 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                 current_stage["agent_prompt"] = agent_prompt
                 system_prompt = BASE_SYSTEM_INSTRUCTIONS + agent_prompt + build_tool_prompt(tools)
 
-                print(f"Config received (non-streaming): {len(tools)} tools, language={transcription_language}")
+                slog("config", f"(non-streaming) Received: {len(tools)} tools, language={transcription_language}")
                 if tools:
-                    print(f"Tools registered: {[t.get('name') for t in tools]}")
+                    slog("config", f"Tools registered: {[t.get('name') for t in tools]}")
 
                 session_id = message.get("session_id") or message.get("call_id") or session_id
                 incoming_history_raw = message.get("conversation_history")
@@ -2337,7 +2563,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     })
 
                 if response_type == "new-stage" and stage_config:
-                    print("Stage change triggered by tool result (non-streaming)")
+                    slog("stage", "Stage change triggered by tool result (non-streaming)")
                     new_stage = apply_new_stage(stage_config)
 
                     await websocket.send_json({
@@ -2410,7 +2636,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             )
 
                         if block_reason:
-                            print(f"[tool_guard] Blocking tool call: {block_reason}")
+                            slog("tool_guard", f"Blocking tool call: {block_reason}")
                             fallback_text = inference_result["text"] or (
                                 "Sorry, I'm having trouble completing that step. "
                                 "Could you let me know how you'd like to proceed?"
@@ -2549,7 +2775,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             )
 
                         if block_reason:
-                            print(f"[tool_guard] Blocking tool call: {block_reason}")
+                            slog("tool_guard", f"Blocking tool call: {block_reason}")
                             fallback_text = inference_result["text"] or (
                                 "Sorry, I'm having trouble completing that step. "
                                 "Could you let me know how you'd like to proceed?"
@@ -2736,7 +2962,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         })
 
                 except Exception as e:
-                    print(f"Inference error (non-streaming): {e}")
+                    slog("inference", f"Inference error (non-streaming): {e}")
                     import traceback
                     traceback.print_exc()
                     if websocket.client_state == WebSocketState.CONNECTED:
@@ -2780,10 +3006,10 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     break
 
     except WebSocketDisconnect:
-        print("WebSocket disconnected (non-streaming)")
+        slog("ws", "WebSocket disconnected (non-streaming)")
         await persist_final_history(session_id, conversation_history)
     except Exception as e:
-        print(f"WebSocket error (non-streaming): {e}")
+        slog("ws", f"WebSocket error (non-streaming): {e}")
         import traceback
         traceback.print_exc()
         await persist_final_history(session_id, conversation_history)
@@ -2799,5 +3025,5 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8000, help="Port to bind to")
     args = parser.parse_args()
     
-    print(f"Starting Hausa Ultravox LLM Server on {args.host}:{args.port}")
+    slog("startup", f"Starting Hausa Ultravox LLM Server on {args.host}:{args.port}")
     uvicorn.run(app, host=args.host, port=args.port)

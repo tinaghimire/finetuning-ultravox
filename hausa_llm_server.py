@@ -24,6 +24,7 @@ import base64
 import json
 import argparse
 import os
+import random
 import re
 import uuid
 import io
@@ -48,6 +49,34 @@ WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3")
 MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", "16384"))
 GPU_MEMORY_UTILIZATION = float(os.environ.get("GPU_MEMORY_UTILIZATION", "0.90"))
 DEFAULT_ASSISTANT_GREETING = "Hello and welcome to MTN Nigeria! My name is Zigi. How may I help you today?"
+
+
+# Short filler phrases spoken to the user right before a *subsequent*
+# tool call in a sequential tool-calling chain. They give audible feedback
+# (via the TTS layer) while the next tool is being dispatched to the
+# backend, so there is no awkward silence between tool calls.
+_INTERMEDIATE_FILLERS = (
+    "One second please, let me check.",
+    "Just a moment, let me look that up.",
+    "Give me a second, I'm checking that for you.",
+    "Alright, one moment while I pull that up.",
+    "Hold on a second, checking that now.",
+)
+
+
+def pick_intermediate_filler() -> str:
+    """
+    Return a short, natural-sounding English filler phrase.
+
+    This is used between sequential tool calls: after the 1st tool
+    completes and the model decides another tool call is still required,
+    we emit this filler text to the client so the user hears something
+    while we proceed with the next tool call.
+
+    Returns:
+        str: A randomly chosen filler phrase.
+    """
+    return random.choice(_INTERMEDIATE_FILLERS)
 
 
 def extract_context_from_tool_result(tool_name: str, result: str, context_summary: dict) -> None:
@@ -2318,12 +2347,21 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     )
 
                     if inference_result["tool_call"]:
-                        if inference_result["text"]:
-                            await safe_send_json(websocket, {
-                                "type": "response",
-                                "text": inference_result["text"],
-                                "is_final": False
-                            })
+                        # We are already inside the tool_result handler, so emitting
+                        # another tool_call here means this is the 2nd (or later)
+                        # tool call in a sequential chain. Send an intermediate
+                        # filler text to the backend so the user hears something
+                        # (via TTS) while we proceed with the next tool call.
+                        # Prefer any text the model produced itself; otherwise
+                        # use a short natural filler phrase.
+                        intermediate_text = (
+                            inference_result["text"] or pick_intermediate_filler()
+                        )
+                        await safe_send_json(websocket, {
+                            "type": "response",
+                            "text": intermediate_text,
+                            "is_final": False
+                        })
                         call_id = str(uuid.uuid4())
                         pending_tool_calls[call_id] = inference_result["tool_call"].get("name")
                         append_history(conversation_history, {
@@ -2407,12 +2445,21 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     )
 
                     if inference_result["tool_call"]:
-                        if inference_result["text"]:
-                            await safe_send_json(websocket, {
-                                "type": "response",
-                                "text": inference_result["text"],
-                                "is_final": False
-                            })
+                        # We are already inside the tool_result handler, so emitting
+                        # another tool_call here means this is the 2nd (or later)
+                        # tool call in a sequential chain. Send an intermediate
+                        # filler text to the backend so the user hears something
+                        # (via TTS) while we proceed with the next tool call.
+                        # Prefer any text the model produced itself; otherwise
+                        # use a short natural filler phrase.
+                        intermediate_text = (
+                            inference_result["text"] or pick_intermediate_filler()
+                        )
+                        await safe_send_json(websocket, {
+                            "type": "response",
+                            "text": intermediate_text,
+                            "is_final": False
+                        })
                         call_id = str(uuid.uuid4())
                         pending_tool_calls[call_id] = inference_result["tool_call"].get("name")
                         append_history(conversation_history, {

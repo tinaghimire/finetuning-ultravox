@@ -770,6 +770,13 @@ Do NOT skip this step.
 10. If a tool returns an error (content starting with "Tool error:"), do NOT immediately re-call that same tool and do NOT call a DIFFERENT tool to "recover". Finalize this turn with ONE short conversational sentence telling the user what failed and asking how they'd like to proceed. Then wait for the user's next instruction.
 11. Carry forward parameters you already have (especially `customerNumber`) across EVERY tool call in the same turn. Never drop a required parameter you used successfully earlier.
 12. The "STRICT TOOL TRIGGERS" rule only applies on the FIRST time in a conversation you need that information. If you already have the value from a prior tool result, reuse it instead of calling the tool again.
+13. TURN COMPLETION (STOP CALLING TOOLS): Once every tool required for the CURRENT user request in THIS turn has returned successfully, you MUST stop emitting tool calls and respond to the user in natural language using the results already in context. Never re-emit a tool call that already succeeded in this same turn. If the user's asked-for information is already present in this turn's tool results, speak that information directly instead of re-calling the tool. On a NEW user turn, tool calling is available again normally.
+
+Example of correct turn completion:
+- User: "Check my balance and give me offers."
+- Assistant → checkBalance tool_call → tool returns balance
+- Assistant → getCvmOffers tool_call → tool returns offers
+- Assistant (FINAL, no more tool calls): "Your balance is NGN 1250.33. Here are your offers: Option 1 ... Option 2 ... Which one would you like to activate?"
 """
 
 

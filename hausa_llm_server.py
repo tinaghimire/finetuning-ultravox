@@ -57,6 +57,16 @@ GPU_MEMORY_UTILIZATION = float(os.environ.get("GPU_MEMORY_UTILIZATION", "0.90"))
 # from entering a recovery / duplicate-tool-call loop (e.g. re-calling checkBalance
 # over and over after an unrelated tool returns an error).
 MAX_TOOL_CALLS_PER_TURN = int(os.environ.get("MAX_TOOL_CALLS_PER_TURN", "6"))
+# Cap on how many sequential tool calls still justify re-feeding the user audio
+# on follow-up inferences. Re-feeding the original audio keeps multi-intent
+# chaining working (e.g. "check balance AND give me offers"), but continuing
+# to re-feed it forever biases the model to re-call the FIRST tool (because
+# it keeps hearing "check my balance"), which manifests as duplicate tool
+# calls after all intents have been satisfied. With the default of 1, audio
+# is re-fed for the follow-up after tool #1 (so tool #2 can chain), then the
+# follow-up after tool #2 becomes text-only so the model must respond from
+# history. Bump to 2 to support 3-tool chains, etc.
+MAX_AUDIO_REFEED_FOLLOWUPS = int(os.environ.get("MAX_AUDIO_REFEED_FOLLOWUPS", "1"))
 DEFAULT_ASSISTANT_GREETING = "Hello and welcome to MTN Nigeria! My name is Zigi. How may I help you today?"
 
 # Console logging: set LOG_FULL_PROMPT=0 to disable dumping the rendered prompt.
@@ -1654,6 +1664,13 @@ async def realtime_endpoint(websocket: WebSocket):
     # Reset when a stage reset clears history; overwritten on each new user `process`.
     current_turn_audio_b64: Optional[str] = None
 
+    # Per-user-turn counter of tool calls already emitted. Used to gate audio
+    # re-feeding on follow-up inferences: once we exceed MAX_AUDIO_REFEED_FOLLOWUPS
+    # re-feeds, follow-ups switch to text-only so the model stops re-hearing the
+    # original intent and looping on the first tool call. Reset at every new
+    # `msg_type == "process"` and on stage resets.
+    tool_calls_this_turn: int = 0
+
     default_prompt = """You are a helpful voice assistant.
 Respond naturally to what the user says.
 If you cannot understand the audio, ask the user to repeat themselves."""
@@ -1670,7 +1687,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
     
     def apply_new_stage(stage_config):
         """Apply a new stage configuration."""
-        nonlocal system_prompt, tools, transcription_language, current_stage, current_turn_audio_b64
+        nonlocal system_prompt, tools, transcription_language, current_stage, current_turn_audio_b64, tool_calls_this_turn
         
         current_stage["id"] += 1
         slog("stage", f"Transitioning to stage {current_stage['id']}")
@@ -1702,8 +1719,10 @@ If you cannot understand the audio, ask the user to repeat themselves."""
         if "initialMessages" in stage_config:
             conversation_history.clear()
             # Stage reset invalidates the pending user audio - the prior utterance no longer
-            # applies to the new stage context.
+            # applies to the new stage context. Also reset the per-turn tool-call
+            # counter so audio re-feed gating starts fresh for the next user turn.
             current_turn_audio_b64 = None
+            tool_calls_this_turn = 0
             for msg in stage_config["initialMessages"]:
                 append_history(conversation_history, {
                     "role": msg.get("role", "user").lower().replace("message_role_", ""),
@@ -1866,14 +1885,21 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     await websocket.send_json({"type": "processing", "status": "new_stage"})
                     
                     # Generate response after stage change.
-                    # Re-feed the user's original audio via Ultravox if we still have it so
-                    # the model keeps the user's full original intent in view (enables
-                    # sequential tool chaining). Falls back to text-only if no audio
-                    # is cached (e.g. stage reset wiped history).
+                    # Re-feed the user's original audio via Ultravox only while we
+                    # are still within MAX_AUDIO_REFEED_FOLLOWUPS for this user turn.
+                    # Re-feeding enables sequential tool chaining ("balance AND offers"),
+                    # but continuing to re-feed after all intents are satisfied biases
+                    # the model to re-call the FIRST tool because it keeps hearing the
+                    # same original intent. After the cap we switch to text-only so
+                    # the model responds from conversation history.
                     full_response = ""
                     sent_text = ""
                     tool_call_found = None
 
+                    use_audio = (
+                        bool(current_turn_audio_b64)
+                        and tool_calls_this_turn <= MAX_AUDIO_REFEED_FOLLOWUPS
+                    )
                     followup_generator = (
                         stream_inference_with_audio_and_history(
                             current_turn_audio_b64,
@@ -1881,7 +1907,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             conversation_history,
                             context_summary,
                         )
-                        if current_turn_audio_b64
+                        if use_audio
                         else stream_inference_with_history(
                             system_prompt, conversation_history, context_summary
                         )
@@ -1922,6 +1948,8 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     if tool_call_found:
                         call_id = str(uuid.uuid4())
                         pending_tool_calls[call_id] = tool_call_found.get("name")
+                        # Count this tool call for the per-turn audio re-feed gate.
+                        tool_calls_this_turn += 1
                         append_history(conversation_history, {
                             "role": "assistant",
                             "tool_calls": [{
@@ -1984,14 +2012,20 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         )
                     
                     # Generate response after tool result.
-                    # Re-feed the user's original audio via Ultravox if still cached so
-                    # the model keeps the full original intent in view (enables sequential
-                    # tool chaining and follow-up questions). Falls back to text-only if
-                    # no audio is cached.
+                    # Re-feed the user's original audio via Ultravox only while we
+                    # are still within MAX_AUDIO_REFEED_FOLLOWUPS for this user turn.
+                    # Re-feeding enables sequential tool chaining and follow-up
+                    # questions, but continuing to re-feed after all intents are
+                    # satisfied causes duplicate-tool-call loops. After the cap we
+                    # switch to text-only so the model responds from history.
                     full_response = ""
                     sent_text = ""
                     tool_call_found = None
 
+                    use_audio = (
+                        bool(current_turn_audio_b64)
+                        and tool_calls_this_turn <= MAX_AUDIO_REFEED_FOLLOWUPS
+                    )
                     followup_generator = (
                         stream_inference_with_audio_and_history(
                             current_turn_audio_b64,
@@ -1999,7 +2033,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             conversation_history,
                             context_summary,
                         )
-                        if current_turn_audio_b64
+                        if use_audio
                         else stream_inference_with_history(
                             system_prompt, conversation_history, context_summary
                         )
@@ -2040,6 +2074,8 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     if tool_call_found:
                         call_id = str(uuid.uuid4())
                         pending_tool_calls[call_id] = tool_call_found.get("name")
+                        # Count this tool call for the per-turn audio re-feed gate.
+                        tool_calls_this_turn += 1
                         append_history(conversation_history, {
                             "role": "assistant",
                             "tool_calls": [{
@@ -2120,6 +2156,10 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                 # view across sequential tool calls.
                 current_turn_audio_b64 = audio_b64
 
+                # New user turn: reset the per-turn tool-call counter so audio
+                # re-feed gating (MAX_AUDIO_REFEED_FOLLOWUPS) restarts cleanly.
+                tool_calls_this_turn = 0
+
                 # Add user message placeholder immediately (will be updated with transcript later)
                 append_history(conversation_history, {
                     "role": "user",
@@ -2187,6 +2227,8 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     if tool_call_found:
                         call_id = str(uuid.uuid4())
                         pending_tool_calls[call_id] = tool_call_found.get("name")
+                        # Count this tool call for the per-turn audio re-feed gate.
+                        tool_calls_this_turn += 1
                         append_history(conversation_history, {
                             "role": "assistant",
                             "tool_calls": [{
@@ -2566,9 +2608,16 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     await websocket.send_json({"type": "processing", "status": "new_stage"})
 
                     # Re-feed the user's original audio on this follow-up inference if we
-                    # still have it cached. This keeps the user's full original intent in
-                    # view and enables sequential tool chaining. Falls back to text-only
-                    # when no audio is cached (e.g. stage reset wiped it).
+                    # still have it cached AND we haven't already re-fed it more times
+                    # than MAX_AUDIO_REFEED_FOLLOWUPS. Re-feeding enables sequential tool
+                    # chaining ("check balance AND give offers"), but doing it forever
+                    # re-biases the model to re-call the FIRST tool because it keeps
+                    # hearing the same original intent. After the cap, we switch to
+                    # text-only so the model must respond from conversation history.
+                    use_audio = (
+                        bool(current_turn_audio_b64)
+                        and tool_calls_this_turn <= MAX_AUDIO_REFEED_FOLLOWUPS
+                    )
                     followup_generator = (
                         stream_inference_with_audio_and_history(
                             current_turn_audio_b64,
@@ -2576,7 +2625,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             conversation_history,
                             context_summary,
                         )
-                        if current_turn_audio_b64
+                        if use_audio
                         else stream_inference_with_history(
                             system_prompt, conversation_history, context_summary
                         )
@@ -2616,24 +2665,41 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             # text this step. Re-run ONE follow-up inference with
                             # tools disabled (empty tools list) to force a natural
                             # conversational reply built from the tool results
-                            # already present in history.
-                            retry_generator = (
-                                stream_inference_with_audio_and_history(
-                                    current_turn_audio_b64,
-                                    system_prompt,
-                                    conversation_history,
-                                    context_summary,
-                                )
-                                if current_turn_audio_b64
-                                else stream_inference_with_history(
-                                    system_prompt, conversation_history, context_summary
-                                )
+                            # already present in history. The retry is ALWAYS
+                            # text-only because the audio re-feed is what most
+                            # often caused the duplicate call in the first place.
+                            retry_generator = stream_inference_with_history(
+                                system_prompt, conversation_history, context_summary
                             )
                             retry_result = await run_non_streaming_turn(
                                 retry_generator, []
                             )
+                            # Deterministic fallback: if the retry still produced
+                            # no usable text (model kept emitting tool JSON), replay
+                            # every tool `.result` string from the CURRENT user turn
+                            # in chronological order. This guarantees the user hears
+                            # all tool outputs (e.g. balance + CVM offers).
+                            turn_tool_texts: List[str] = []
+                            for msg in reversed(conversation_history):
+                                if msg.get("role") == "user":
+                                    break
+                                if msg.get("role") == "tool":
+                                    try:
+                                        parsed = json.loads(msg.get("content", ""))
+                                        result_text_only = (
+                                            parsed.get("result", "")
+                                            if isinstance(parsed, dict)
+                                            else ""
+                                        )
+                                    except (json.JSONDecodeError, TypeError):
+                                        result_text_only = msg.get("content", "")
+                                    if result_text_only:
+                                        turn_tool_texts.append(result_text_only)
+                            turn_tool_texts.reverse()
+                            spoken_from_tools = " ".join(turn_tool_texts).strip()
                             fallback_text = (
                                 retry_result["text"]
+                                or spoken_from_tools
                                 or inference_result["text"]
                                 or "How would you like to proceed?"
                             )
@@ -2721,9 +2787,16 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         )
 
                     # Re-feed the user's original audio on this follow-up inference if we
-                    # still have it cached. This keeps the user's full original intent in
-                    # view and enables sequential tool chaining and follow-up questions
-                    # after a tool call. Falls back to text-only when no audio is cached.
+                    # still have it cached AND we haven't already re-fed it more times
+                    # than MAX_AUDIO_REFEED_FOLLOWUPS. Re-feeding enables sequential tool
+                    # chaining and follow-up questions, but continuing to re-feed after
+                    # all intents are satisfied causes duplicate-tool-call loops (the
+                    # model keeps hearing the first intent and re-emits that tool). After
+                    # the cap we switch to text-only so the model responds from history.
+                    use_audio = (
+                        bool(current_turn_audio_b64)
+                        and tool_calls_this_turn <= MAX_AUDIO_REFEED_FOLLOWUPS
+                    )
                     followup_generator = (
                         stream_inference_with_audio_and_history(
                             current_turn_audio_b64,
@@ -2731,7 +2804,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             conversation_history,
                             context_summary,
                         )
-                        if current_turn_audio_b64
+                        if use_audio
                         else stream_inference_with_history(
                             system_prompt, conversation_history, context_summary
                         )
@@ -2771,24 +2844,41 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             # text this step. Re-run ONE follow-up inference with
                             # tools disabled (empty tools list) to force a natural
                             # conversational reply built from the tool results
-                            # already present in history.
-                            retry_generator = (
-                                stream_inference_with_audio_and_history(
-                                    current_turn_audio_b64,
-                                    system_prompt,
-                                    conversation_history,
-                                    context_summary,
-                                )
-                                if current_turn_audio_b64
-                                else stream_inference_with_history(
-                                    system_prompt, conversation_history, context_summary
-                                )
+                            # already present in history. The retry is ALWAYS
+                            # text-only because the audio re-feed is what most
+                            # often caused the duplicate call in the first place.
+                            retry_generator = stream_inference_with_history(
+                                system_prompt, conversation_history, context_summary
                             )
                             retry_result = await run_non_streaming_turn(
                                 retry_generator, []
                             )
+                            # Deterministic fallback: if the retry still produced
+                            # no usable text (model kept emitting tool JSON), replay
+                            # every tool `.result` string from the CURRENT user turn
+                            # in chronological order. This guarantees the user hears
+                            # all tool outputs (e.g. balance + CVM offers).
+                            turn_tool_texts: List[str] = []
+                            for msg in reversed(conversation_history):
+                                if msg.get("role") == "user":
+                                    break
+                                if msg.get("role") == "tool":
+                                    try:
+                                        parsed = json.loads(msg.get("content", ""))
+                                        result_text_only = (
+                                            parsed.get("result", "")
+                                            if isinstance(parsed, dict)
+                                            else ""
+                                        )
+                                    except (json.JSONDecodeError, TypeError):
+                                        result_text_only = msg.get("content", "")
+                                    if result_text_only:
+                                        turn_tool_texts.append(result_text_only)
+                            turn_tool_texts.reverse()
+                            spoken_from_tools = " ".join(turn_tool_texts).strip()
                             fallback_text = (
                                 retry_result["text"]
+                                or spoken_from_tools
                                 or inference_result["text"]
                                 or "How would you like to proceed?"
                             )

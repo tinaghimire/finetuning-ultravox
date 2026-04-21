@@ -2607,10 +2607,35 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             )
 
                         if block_reason:
-                            slog("tool_guard", f"Blocking tool call: {block_reason}")
-                            fallback_text = inference_result["text"] or (
-                                "Sorry, I'm having trouble completing that step. "
-                                "Could you let me know how you'd like to proceed?"
+                            slog(
+                                "tool_guard",
+                                f"Blocking tool call: {block_reason}; retrying text-only",
+                            )
+                            # Recovery path: the guard suppressed a duplicate /
+                            # over-cap tool call, so the model produced no spoken
+                            # text this step. Re-run ONE follow-up inference with
+                            # tools disabled (empty tools list) to force a natural
+                            # conversational reply built from the tool results
+                            # already present in history.
+                            retry_generator = (
+                                stream_inference_with_audio_and_history(
+                                    current_turn_audio_b64,
+                                    system_prompt,
+                                    conversation_history,
+                                    context_summary,
+                                )
+                                if current_turn_audio_b64
+                                else stream_inference_with_history(
+                                    system_prompt, conversation_history, context_summary
+                                )
+                            )
+                            retry_result = await run_non_streaming_turn(
+                                retry_generator, []
+                            )
+                            fallback_text = (
+                                retry_result["text"]
+                                or inference_result["text"]
+                                or "How would you like to proceed?"
                             )
                             append_history(conversation_history, {
                                 "role": "assistant",
@@ -2737,10 +2762,35 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                             )
 
                         if block_reason:
-                            slog("tool_guard", f"Blocking tool call: {block_reason}")
-                            fallback_text = inference_result["text"] or (
-                                "Sorry, I'm having trouble completing that step. "
-                                "Could you let me know how you'd like to proceed?"
+                            slog(
+                                "tool_guard",
+                                f"Blocking tool call: {block_reason}; retrying text-only",
+                            )
+                            # Recovery path: the guard suppressed a duplicate /
+                            # over-cap tool call, so the model produced no spoken
+                            # text this step. Re-run ONE follow-up inference with
+                            # tools disabled (empty tools list) to force a natural
+                            # conversational reply built from the tool results
+                            # already present in history.
+                            retry_generator = (
+                                stream_inference_with_audio_and_history(
+                                    current_turn_audio_b64,
+                                    system_prompt,
+                                    conversation_history,
+                                    context_summary,
+                                )
+                                if current_turn_audio_b64
+                                else stream_inference_with_history(
+                                    system_prompt, conversation_history, context_summary
+                                )
+                            )
+                            retry_result = await run_non_streaming_turn(
+                                retry_generator, []
+                            )
+                            fallback_text = (
+                                retry_result["text"]
+                                or inference_result["text"]
+                                or "How would you like to proceed?"
                             )
                             append_history(conversation_history, {
                                 "role": "assistant",

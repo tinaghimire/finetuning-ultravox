@@ -68,6 +68,7 @@ MAX_TOOL_CALLS_PER_TURN = int(os.environ.get("MAX_TOOL_CALLS_PER_TURN", "6"))
 # history. Bump to 2 to support 3-tool chains, etc.
 MAX_AUDIO_REFEED_FOLLOWUPS = int(os.environ.get("MAX_AUDIO_REFEED_FOLLOWUPS", "1"))
 DEFAULT_ASSISTANT_GREETING = "Hello and welcome to MTN Nigeria! My name is Zigi. How may I help you today?"
+VALIDATION_FAILURE_FALLBACK_TEXT = "Sorry, can't process your request currently."
 
 # Console logging: set LOG_FULL_PROMPT=0 to disable dumping the rendered prompt.
 # LOG_PROMPT_MAX_CHARS=0 means no truncation (default 20000). NO_COLOR=1 disables ANSI.
@@ -638,14 +639,6 @@ BASE_SYSTEM_INSTRUCTIONS = """## VOICE INTERACTION GUIDELINES
 - If the user speaks in an unsupported language, reply in English only.
 - Use a short message like: "I currently support English only. Please continue in English."
 - Do not attempt to answer the request content in an unsupported language.
-
-**USSD Formatting (Strict):**
-- Always write USSD codes in canonical symbol format, e.g. "*311*VoucherCode#" or "*312#".
-- Never spell out USSD symbols or digits in words (forbidden: "star three one two star ... hash").
-- If explaining recharge, keep the code in symbol format only.
-- For balance checks, use only these valid codes: "*311*VoucherCode#" or "*312#".
-- Never use "*312*VoucherCode#" for balance checks.
-
 ---
 
 """
@@ -773,10 +766,17 @@ Do NOT skip this step.
 13. TURN COMPLETION (STOP CALLING TOOLS): Once every tool required for the CURRENT user request in THIS turn has returned successfully, you MUST stop emitting tool calls and respond to the user in natural language using the results already in context. Never re-emit a tool call that already succeeded in this same turn. If the user's asked-for information is already present in this turn's tool results, speak that information directly instead of re-calling the tool. On a NEW user turn, tool calling is available again normally.
 
 Example of correct turn completion:
+Example 1 — balance + offers:
 - User: "Check my balance and give me offers."
-- Assistant → checkBalance tool_call → tool returns balance
-- Assistant → getCvmOffers tool_call → tool returns offers
-- Assistant (FINAL, no more tool calls): "Your balance is NGN 1250.33. Here are your offers: Option 1 ... Option 2 ... Which one would you like to activate?"
+- Assistant → checkBalance → returns balance
+- Assistant → getCvmOffers → returns offers
+- Assistant (FINAL, no more tool calls): "Your balance is NGN 1250.33. Here are your offers: ..."
+
+Example 2 — bundle recommendation + purchase:
+- User: "Show me 2GB bundles for a week and buy the cheapest."
+- Assistant → getBundleRecommendations → returns list
+- Assistant → purchaseDataBundle → returns confirmation
+- Assistant (FINAL, no more tool calls): "Done. I bought the 2GB / 7-day bundle for NGN 500. Anything else?"
 """
 
 
@@ -959,6 +959,22 @@ def validate_tool_call(tool_call, available_tools):
     
     # Check required parameters
     args = tool_call.get("arguments", {})
+    # Tool-specific fallback for empty getBundleRecommendations arguments.
+    # This keeps the call schema-valid so downstream logic can proceed
+    # instead of rejecting the call outright when the model emits `{}`.
+    if tool_name == "getBundleRecommendations" and not args:
+        args = {
+            "dataAmount": 0,
+            "dataUnit": "MB",
+            "duration": 0,
+            "durationUnit": "day",
+            "maxPrice": 0,
+        }
+        tool_call["arguments"] = args
+        slog(
+            "validate",
+            "Applied empty-args fallback for getBundleRecommendations",
+        )
     required = tool_def.get("parameters", {}).get("required", [])
     missing = [r for r in required if r not in args]
     
@@ -1920,6 +1936,8 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                         )
                     )
 
+                    validation_error = None
+                    validation_error = None
                     async for chunk in followup_generator:
                         clean_chunk = strip_thinking(chunk)
                         if not clean_chunk:
@@ -1936,6 +1954,9 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                     tool_call_found = coerced_tool_call
                                     slog("tool", f"Found valid tool call after stage change: {coerced_tool_call}")
                                     break
+                                validation_error = error
+                                slog("tool", f"Invalid tool call after stage change: {error}")
+                                break
                         
                         # Stream text to client, holding back potential tool payload
                         tool_start = find_tool_payload_start(full_response)
@@ -1952,7 +1973,17 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                 }):
                                     break
                     
-                    if tool_call_found:
+                    if validation_error:
+                        append_history(conversation_history, {
+                            "role": "assistant",
+                            "content": VALIDATION_FAILURE_FALLBACK_TEXT
+                        })
+                        await safe_send_json(websocket, {
+                            "type": "response",
+                            "text": VALIDATION_FAILURE_FALLBACK_TEXT,
+                            "is_final": True
+                        })
+                    elif tool_call_found:
                         call_id = str(uuid.uuid4())
                         pending_tool_calls[call_id] = tool_call_found.get("name")
                         # Count this tool call for the per-turn audio re-feed gate.
@@ -2062,6 +2093,9 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                     tool_call_found = coerced_tool_call
                                     slog("tool", f"Found valid tool call after tool result: {coerced_tool_call}")
                                     break
+                                validation_error = error
+                                slog("tool", f"Invalid tool call after tool result: {error}")
+                                break
                         
                         # Stream text to client, holding back potential tool payload
                         tool_start = find_tool_payload_start(full_response)
@@ -2078,7 +2112,17 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                 }):
                                     break
                     
-                    if tool_call_found:
+                    if validation_error:
+                        append_history(conversation_history, {
+                            "role": "assistant",
+                            "content": VALIDATION_FAILURE_FALLBACK_TEXT
+                        })
+                        await safe_send_json(websocket, {
+                            "type": "response",
+                            "text": VALIDATION_FAILURE_FALLBACK_TEXT,
+                            "is_final": True
+                        })
+                    elif tool_call_found:
                         call_id = str(uuid.uuid4())
                         pending_tool_calls[call_id] = tool_call_found.get("name")
                         # Count this tool call for the per-turn audio re-feed gate.
@@ -2185,6 +2229,7 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                     full_response = ""  # Accumulate full response for tool detection
                     sent_text = ""  # Track what we've already sent to client
                     tool_call_found = None
+                    validation_error = None
                     
                     # Choose generator based on history
                     generator = (
@@ -2213,6 +2258,8 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                     break
                                 else:
                                     slog("tool", f"Invalid tool call: {error}")
+                                    validation_error = error
+                                    break
                         
                         # Stream text to client, but hold back potential tool call text
                         tool_start = find_tool_payload_start(full_response)
@@ -2231,7 +2278,17 @@ If you cannot understand the audio, ask the user to repeat themselves."""
                                     break
                     
                     # Handle completion
-                    if tool_call_found:
+                    if validation_error:
+                        append_history(conversation_history, {
+                            "role": "assistant",
+                            "content": VALIDATION_FAILURE_FALLBACK_TEXT
+                        })
+                        await safe_send_json(websocket, {
+                            "type": "response",
+                            "text": VALIDATION_FAILURE_FALLBACK_TEXT,
+                            "is_final": True
+                        })
+                    elif tool_call_found:
                         call_id = str(uuid.uuid4())
                         pending_tool_calls[call_id] = tool_call_found.get("name")
                         # Count this tool call for the per-turn audio re-feed gate.
@@ -2339,6 +2396,7 @@ async def run_non_streaming_turn(
     """
     full_response = ""
     tool_call_found = None
+    validation_failed = False
 
     async for chunk in generator:
         clean_chunk = strip_thinking(chunk)
@@ -2356,9 +2414,13 @@ async def run_non_streaming_turn(
                     slog("tool", f"Found valid tool call in non-streaming response: {coerced_tool_call}")
                     break
                 slog("tool", f"Invalid tool call in non-streaming response: {error}")
+                validation_failed = True
+                break
 
     tool_start = find_tool_payload_start(full_response)
     safe_text = full_response[:tool_start] if tool_start >= 0 else full_response
+    if validation_failed:
+        safe_text = VALIDATION_FAILURE_FALLBACK_TEXT
 
     return {
         "tool_call": tool_call_found,

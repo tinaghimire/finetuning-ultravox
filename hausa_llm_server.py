@@ -1477,39 +1477,8 @@ async def generate_text_completion_from_turns(
     Returns:
         The full generated text (decoded tokens concatenated), after ``clean_response``.
     """
-    t_prompt0 = time.perf_counter()
-    prompt = tokenizer.apply_chat_template(
-        turns,
-        tokenize=False,
-        add_generation_prompt=True,
-    )
-    t_prompt_ms = (time.perf_counter() - t_prompt0) * 1000.0
-
-    request_id = str(uuid.uuid4())
-    log_final_prompt("summary", prompt, request_id=request_id, turns_debug=turns)
-
-    prev_text = ""
-    t_gen0 = time.perf_counter()
-    first_token_logged = False
-
-    async for output in engine.generate(prompt, sampling_params, request_id):
-        if output.outputs:
-            current_text = output.outputs[0].text
-            if len(current_text) > len(prev_text):
-                delta = current_text[len(prev_text):]
-                clean_delta = clean_response(delta)
-                if clean_delta:
-                    if not first_token_logged:
-                        ttfb_ms = (time.perf_counter() - t_gen0) * 1000.0
-                        slog(
-                            "timing",
-                            f"[summary][{request_id}] prompt_build_ms={t_prompt_ms:.1f} "
-                            f"ttfb_ms={ttfb_ms:.1f}",
-                        )
-                        first_token_logged = True
-                prev_text = current_text
-
-    return clean_response(prev_text)
+    text, _, _, _ = await generate_text_completion_details_from_turns(turns, sampling_params)
+    return text
 
 
 class SummaryMessageModel(BaseModel):
@@ -1527,6 +1496,101 @@ class SummaryRequestModel(BaseModel):
         ...,
         description="Typically system (instructions) plus user (transcript to summarize).",
     )
+
+
+class TextGenerationRequestModel(BaseModel):
+    """Request body for generic text generation endpoints."""
+
+    model: Optional[str] = Field(
+        default=None,
+        description="Optional client-facing model id. If provided, it must match MULTIMODAL_LLM_MODEL.",
+    )
+    input: Optional[str] = Field(
+        default=None,
+        description="Convenience alias for a single user message.",
+    )
+    system_prompt: Optional[str] = Field(
+        default=None,
+        description="Optional system prompt prepended as a system message.",
+    )
+    messages: List[SummaryMessageModel] = Field(
+        default_factory=list,
+        description="Chat history as OpenAI-style messages.",
+    )
+    temperature: float = Field(0.3, ge=0.0, le=2.0)
+    top_p: float = Field(0.9, ge=0.0, le=1.0)
+    max_tokens: int = Field(1024, ge=1, le=4096)
+    repetition_penalty: float = Field(1.1, ge=0.5, le=2.0)
+
+
+def build_turns_from_messages(
+    messages: List[SummaryMessageModel],
+    *,
+    system_prompt: Optional[str] = None,
+    input_text: Optional[str] = None,
+) -> List[Dict[str, str]]:
+    """Normalize request content into chat turns for text inference."""
+    turns: List[Dict[str, str]] = []
+
+    if system_prompt and system_prompt.strip():
+        turns.append({"role": "system", "content": system_prompt.strip()})
+
+    for msg in messages:
+        role = msg.role.strip().lower()
+        if role not in ("system", "user", "assistant"):
+            raise ValueError(f"invalid_role:{msg.role}")
+        content = (msg.content or "").strip()
+        if not content:
+            raise ValueError(f"empty_content:{msg.role}")
+        turns.append({"role": role, "content": content})
+
+    if input_text and input_text.strip():
+        turns.append({"role": "user", "content": input_text.strip()})
+
+    return turns
+
+
+async def generate_text_completion_details_from_turns(
+    turns: List[Dict[str, str]],
+    sampling_params,
+) -> tuple[str, str, int, int]:
+    """Run a single text-only completion and return output plus basic usage details."""
+    t_prompt0 = time.perf_counter()
+    prompt = tokenizer.apply_chat_template(
+        turns,
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    t_prompt_ms = (time.perf_counter() - t_prompt0) * 1000.0
+
+    prompt_tokens = len(tokenizer.encode(prompt))
+    request_id = str(uuid.uuid4())
+    prev_text = ""
+    t_gen0 = time.perf_counter()
+    first_token_logged = False
+    finish_reason = "stop"
+    completion_tokens = 0
+
+    async for output in engine.generate(prompt, sampling_params, request_id):
+        if output.outputs:
+            current_output = output.outputs[0]
+            current_text = current_output.text
+            finish_reason = getattr(current_output, "finish_reason", None) or finish_reason
+            token_ids = getattr(current_output, "token_ids", None) or []
+            completion_tokens = len(token_ids)
+            if len(current_text) > len(prev_text):
+                delta = current_text[len(prev_text):]
+                clean_delta = clean_response(delta)
+                if clean_delta and not first_token_logged:
+                    ttfb_ms = (time.perf_counter() - t_gen0) * 1000.0
+                    print(
+                        f"[timing][summary][{request_id}] prompt_build_ms={t_prompt_ms:.1f} "
+                        f"ttfb_ms={ttfb_ms:.1f}"
+                    )
+                    first_token_logged = True
+                prev_text = current_text
+
+    return clean_response(prev_text), str(finish_reason), prompt_tokens, completion_tokens
 
 
 # FastAPI app
@@ -1548,7 +1612,7 @@ async def health():
 async def list_models():
     return {
         "object": "list",
-        "data": [{"id": MODEL_NAME, "object": "model"}]
+        "data": [{"id": MULTIMODAL_LLM_MODEL, "object": "model"}]
     }
 
 
@@ -1605,20 +1669,24 @@ async def summarize_call(request: SummaryRequestModel):
             content={"error": "messages_required"},
         )
 
-    turns: List[Dict[str, str]] = []
-    for msg in request.messages:
-        role = msg.role.strip().lower()
-        if role not in ("system", "user", "assistant"):
+    try:
+        turns = build_turns_from_messages(request.messages)
+    except ValueError as exc:
+        error_type, _, error_value = str(exc).partition(":")
+        if error_type == "invalid_role":
             return JSONResponse(
                 status_code=400,
-                content={"error": "invalid_role", "role": msg.role},
+                content={"error": "invalid_role", "role": error_value},
             )
-        if not (msg.content or "").strip():
+        if error_type == "empty_content":
             return JSONResponse(
                 status_code=400,
-                content={"error": "empty_content", "role": msg.role},
+                content={"error": "empty_content", "role": error_value},
             )
-        turns.append({"role": role, "content": msg.content})
+        return JSONResponse(
+            status_code=400,
+            content={"error": "invalid_request", "detail": str(exc)},
+        )
 
     if not any(t["role"] == "user" for t in turns):
         return JSONResponse(
@@ -1648,6 +1716,116 @@ async def summarize_call(request: SummaryRequestModel):
         )
 
     return {"choices": [{"message": {"content": text}}]}
+
+
+@app.post("/v1/text/generate")
+async def generate_text(request: TextGenerationRequestModel):
+    """Generate plain text from chat-style input."""
+    if request.model and request.model != MULTIMODAL_LLM_MODEL:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "invalid_model",
+                "expected": MULTIMODAL_LLM_MODEL,
+                "received": request.model,
+            },
+        )
+
+    try:
+        turns = build_turns_from_messages(
+            request.messages,
+            system_prompt=request.system_prompt,
+            input_text=request.input,
+        )
+    except ValueError as exc:
+        error_type, _, error_value = str(exc).partition(":")
+        if error_type == "invalid_role":
+            return JSONResponse(
+                status_code=400,
+                content={"error": "invalid_role", "role": error_value},
+            )
+        if error_type == "empty_content":
+            return JSONResponse(
+                status_code=400,
+                content={"error": "empty_content", "role": error_value},
+            )
+        return JSONResponse(
+            status_code=400,
+            content={"error": "invalid_request", "detail": str(exc)},
+        )
+
+    if not turns:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "messages_required"},
+        )
+
+    if not any(turn["role"] == "user" for turn in turns):
+        return JSONResponse(
+            status_code=400,
+            content={"error": "user_message_required"},
+        )
+
+    try:
+        from vllm import SamplingParams
+
+        sampling_params = SamplingParams(
+            temperature=request.temperature,
+            top_p=request.top_p,
+            max_tokens=request.max_tokens,
+            repetition_penalty=request.repetition_penalty,
+        )
+        text, finish_reason, prompt_tokens, completion_tokens = await generate_text_completion_details_from_turns(
+            turns,
+            sampling_params,
+        )
+        text = strip_thinking(text).strip()
+    except Exception as e:
+        print(f"Text inference error: {e}")
+        import traceback
+
+        traceback.print_exc()
+        return JSONResponse(
+            status_code=500,
+            content={"error": "inference_failed", "detail": str(e)},
+        )
+
+    return {
+        "id": f"txtcmpl-{uuid.uuid4().hex[:12]}",
+        "object": "text_completion",
+        "created": int(time.time()),
+        "model": request.model or MULTIMODAL_LLM_MODEL,
+        "text": text,
+        "finish_reason": finish_reason,
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+    }
+
+
+@app.post("/v1/chat/completions")
+async def create_chat_completion(request: TextGenerationRequestModel):
+    """OpenAI-style chat completions endpoint backed by the text-only inference path."""
+    response = await generate_text(request)
+    if isinstance(response, JSONResponse):
+        return response
+
+    return {
+        "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": response["model"],
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": response["text"]},
+                "finish_reason": response["finish_reason"],
+            }
+        ],
+        "usage": response["usage"],
+    }
 
 
 @app.websocket("/v1/realtime")

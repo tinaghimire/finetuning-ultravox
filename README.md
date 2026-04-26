@@ -6,7 +6,7 @@ Standalone WebSocket server for real-time voice interaction: **vLLM** (Hausa Ult
 
 ## What it does
 
-- **HTTP**: `GET /health`, `GET /v1/models`
+- **HTTP**: `GET /health`, `GET /v1/models`, `POST /v1/summary`, `POST /v1/text/generate`, `POST /v1/chat/completions`
 - **WebSocket** `ws://host:8000/v1/realtime`: send audio (base64), get transcript + LLM response; supports tool calls, stage changes, and config (system prompt, tools, language).
 
 Models (Hugging Face) are loaded at startup and cached under `/app/model_cache` (in Kubernetes this is a PVC).
@@ -135,6 +135,44 @@ export ACR_PASSWORD="<your-acr-password>"
 
 ```bash
 ./deploy.sh --delete
+```
+
+---
+
+## Text endpoints
+
+### `POST /v1/text/generate`
+
+Generates plain text from either `input` or `messages`.
+
+```bash
+curl -X POST http://localhost:8000/v1/text/generate \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "fixie-ai/ultravox-v0_6-llama-3_3-70b",
+    "system_prompt": "You are a concise support assistant.",
+    "input": "Summarize MTN Pulse in one sentence.",
+    "temperature": 0.2,
+    "max_tokens": 128
+  }'
+```
+
+### `POST /v1/chat/completions`
+
+OpenAI-style chat completions response format.
+
+```bash
+curl -X POST http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "fixie-ai/ultravox-v0_6-llama-3_3-70b",
+    "messages": [
+      {"role": "system", "content": "You are a concise support assistant."},
+      {"role": "user", "content": "Summarize MTN Pulse in one sentence."}
+    ],
+    "temperature": 0.2,
+    "max_tokens": 128
+  }'
 ```
 
 ---

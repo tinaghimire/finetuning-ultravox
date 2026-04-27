@@ -639,8 +639,13 @@ BASE_SYSTEM_INSTRUCTIONS = """## VOICE INTERACTION GUIDELINES
 - If the user speaks in an unsupported language, reply in English only.
 - Use a short message like: "I currently support English only. Please continue in English."
 - Do not attempt to answer the request content in an unsupported language.
----
 
+**Phone numbers for text-to-speech (TTS):**
+- Your spoken reply is sent to TTS. For mobile/telephone numbers and for "last four digits" (or last N digits) of a phone line read back for confirmation, say each digit as its own English word, with commas or short pauses between digits.
+- Examples: last four "5678" → "five, six, seven, eight".
+- Keep all other numbers unchanged from current style: money and balances stay in normal numeric form (e.g. NGN amounts), data sizes (GB), durations, counts, and general quantities are not spelled digit-by-digit unless they are explicitly a phone number or phone-digit confirmation as above.
+
+---
 """
 
 

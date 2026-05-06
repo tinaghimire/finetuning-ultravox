@@ -10,12 +10,16 @@ data:
   HOST: "0.0.0.0"
   PORT: "8000"
   MODEL_NAME: "fixie-ai/ultravox-v0_6_llama-3_3-70b"
+  # Optional: set to a local checkpoint directory (e.g. "/app/model_cache/subset/checkpoint-13500").
+  # If unset, the server auto-uses `subset/checkpoint-13500` when present.
+  MODEL_PATH: ""
   N_GPU: "2"
   WHISPER_MODEL: "large-v3"
   HF_HOME: "/app/model_cache"
   TRANSFORMERS_CACHE: "/app/model_cache"
-  HF_TOKEN: "REDACTED_HF_TOKEN"
-  HUGGING_FACE_HUB_TOKEN: "REDACTED_HF_TOKEN"
+  # Do NOT store tokens in a ConfigMap. Provide them via a Kubernetes Secret instead.
+  HF_TOKEN: ""
+  HUGGING_FACE_HUB_TOKEN: ""
   # Llama 70B on 2x H100 80GB - 16K context optimal
   MAX_MODEL_LEN: "16384"
   # Use more GPU memory for vLLM

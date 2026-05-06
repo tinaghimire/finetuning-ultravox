@@ -44,10 +44,123 @@ from pydantic import BaseModel, Field
 from starlette.websockets import WebSocketState
 import uvicorn
 
+def _load_dotenv_if_present() -> None:
+    """
+    Best-effort `.env` loader with no third-party dependency.
+
+    Only sets variables that are NOT already present in the process environment.
+    Supports simple `KEY=VALUE` lines with optional surrounding quotes and ignores comments.
+    """
+    candidates = []
+    try:
+        candidates.append(os.path.join(os.getcwd(), ".env"))
+    except Exception:
+        pass
+    try:
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+    except Exception:
+        pass
+
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for raw in f:
+                    line = raw.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if "=" not in line:
+                        continue
+                    key, value = line.split("=", 1)
+                    key = key.strip()
+                    value = value.strip().strip("'").strip('"')
+                    if not key or key in os.environ:
+                        continue
+                    os.environ[key] = value
+        except Exception:
+            # Non-fatal: `.env` is optional.
+            pass
+
+
+_load_dotenv_if_present()
+
 # Model configuration (overridable via environment)
+#
+# Terminology:
+# - MODEL_NAME: client-facing id (usually a Hugging Face repo id).
+# - MODEL_LOAD_PATH: what we actually pass to Transformers/vLLM (local path or MODEL_NAME).
+_EARLY_MODEL_WARNINGS: List[str] = []
 MODEL_NAME = os.environ.get("MODEL_NAME", "fixie-ai/ultravox-v0_6-llama-3_3-70b")
-# Client-facing model id for APIs that expect MULTIMODAL_LLM_MODEL; must match loaded MODEL_NAME in normal setups.
+# Client-facing model id for APIs that expect MULTIMODAL_LLM_MODEL; must match client requests.
 MULTIMODAL_LLM_MODEL = os.environ.get("MULTIMODAL_LLM_MODEL", MODEL_NAME)
+MODEL_PATH = os.environ.get("MODEL_PATH", "").strip()
+SUBSET_PATH = os.environ.get("SUBSET_PATH", "").strip()
+
+
+def _resolve_model_load_path(model_name: str) -> str:
+    """
+    Resolve the model source for Transformers/vLLM.
+
+    Priority:
+    1) Explicit MODEL_PATH (local path)
+    2) Explicit SUBSET_PATH (local path to a checkpoint dir)
+    2) Repo-local subset checkpoint at subset/checkpoint-13500 (if present)
+    3) Container cache subset checkpoint at /app/model_cache/subset/checkpoint-13500 (if present)
+    4) Fall back to model_name (e.g. Hugging Face repo id)
+    """
+    def _as_existing_dir(p: str) -> Optional[str]:
+        if not p:
+            return None
+        abs_path = os.path.abspath(p)
+        return abs_path if os.path.isdir(abs_path) else None
+
+    if MODEL_PATH:
+        existing = _as_existing_dir(MODEL_PATH)
+        if existing:
+            return existing
+        _EARLY_MODEL_WARNINGS.append(f"MODEL_PATH is set but not a directory: {MODEL_PATH!r} (ignoring)")
+
+    if SUBSET_PATH:
+        existing = _as_existing_dir(SUBSET_PATH)
+        if existing:
+            return existing
+
+        # If SUBSET_PATH looks like a subfolder name (e.g. "checkpoint-13500"),
+        # treat it as a subfolder inside the MODEL_NAME Hugging Face repo.
+        if os.sep not in SUBSET_PATH and "/" in model_name:
+            try:
+                from huggingface_hub import snapshot_download
+
+                cache_dir = os.environ.get("HF_HOME") or None
+                snap = snapshot_download(repo_id=model_name, cache_dir=cache_dir)
+                candidate = os.path.join(snap, SUBSET_PATH)
+                if os.path.isdir(candidate):
+                    return candidate
+                _EARLY_MODEL_WARNINGS.append(
+                    f"SUBSET_PATH={SUBSET_PATH!r} not found in HF snapshot for {model_name!r} "
+                    f"(looked for {candidate!r}); falling back to MODEL_NAME"
+                )
+            except Exception as exc:
+                _EARLY_MODEL_WARNINGS.append(
+                    f"SUBSET_PATH={SUBSET_PATH!r} is not a local dir and HF download failed ({exc}); "
+                    f"falling back to MODEL_NAME"
+                )
+        else:
+            _EARLY_MODEL_WARNINGS.append(f"SUBSET_PATH is set but not a directory: {SUBSET_PATH!r} (ignoring)")
+
+    repo_root = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(repo_root, "subset", "checkpoint-13500"),
+        os.path.join("/app/model_cache", "subset", "checkpoint-13500"),
+    ]
+    for path in candidates:
+        if os.path.isdir(path):
+            return path
+    return model_name
+
+
+MODEL_LOAD_PATH = _resolve_model_load_path(MODEL_NAME)
 N_GPU = int(os.environ.get("N_GPU", "4"))
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3")
 # Llama 3.3 70B supports 128K context - use 16K for good balance of context vs memory/latency
@@ -474,15 +587,21 @@ async def init_models():
     from faster_whisper import WhisperModel
     
     start = time.time()
+
+    for warning in _EARLY_MODEL_WARNINGS:
+        slog("warn", warning)
     
+    if MODEL_LOAD_PATH != MODEL_NAME:
+        slog("startup", f"Model load override: MODEL_LOAD_PATH={MODEL_LOAD_PATH} (MODEL_NAME={MODEL_NAME})")
+
     slog("startup", f"+{time.time()-start:.1f}s Loading tokenizer...")
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_LOAD_PATH, trust_remote_code=True)
     slog("startup", f"+{time.time()-start:.1f}s Tokenizer loaded!")
     
     slog("startup", f"+{time.time()-start:.1f}s Initializing AsyncLLMEngine ({MODEL_NAME} on {N_GPU}x GPUs)...")
     
     engine_args = AsyncEngineArgs(
-        model=MODEL_NAME,
+        model=MODEL_LOAD_PATH,
         trust_remote_code=True,
         tensor_parallel_size=N_GPU,
         max_model_len=MAX_MODEL_LEN,

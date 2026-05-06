@@ -1,0 +1,482 @@
+
+run_id=fb7e3855-e468-49f8-a513-ed40f4f11d77
+started_at_unix=1778056694.4910345
+audio_file=english_audio.wav
+server=ws://localhost:8000/v1/realtime
+lang=en
+
+Connecting to ws://localhost:8000/v1/realtime...
+Connected!
+Sent config (language=en)
+Config ack: {"type":"config_ack","tools_registered":0,"session_id":"34fde8f9-c0be-400d-a3c6-41604a9a0c46"}
+Sent audio (508008 bytes base64)
+Sent process command
+
+==================================================
+RESPONSES:
+==================================================
+[STATUS] started
+Lagos is our economic hub, offering great
+ career
+ opportunities
+ and
+ lifestyle
+ options
+,
+ Got
+ it
+.
+ What
+ brings
+ you
+ to
+ Lagos
+?
+
+
+[waiting for transcript...]
+
+[TRANSCRIPT] (lang=en, prob=N/A):
+  "I was wondering if you could tell me a bit more about what it's like to live and work there."
+[HEARD] (whisper): I was wondering if you could tell me a bit more about what it's like to live and work there.
+==================================================
+SUMMARY:
+  Detected language: en
+  Heard (whisper): I was wondering if you could tell me a bit more about what it's like to live and work there.
+  Response: Lagos is our economic hub, offering great career opportunities and lifestyle options, Got it. What brings you to Lagos?
+==================================================
+ok=True
+elapsed_ms=3840.6
+finished_at_unix=1778056698.3328528
+
+run_id=f1e2d8b9-0a18-42a7-9047-1842adfe66de
+started_at_unix=1778056698.3330288
+audio_file=english_audio_style_100.wav
+server=ws://localhost:8000/v1/realtime
+lang=en
+
+Connecting to ws://localhost:8000/v1/realtime...
+Connected!
+Sent config (language=en)
+Config ack: {"type":"config_ack","tools_registered":0,"session_id":"51fc21ec-3a38-447d-9a61-c9e4ec554654"}
+Sent audio (964200 bytes base64)
+Sent process command
+
+==================================================
+RESPONSES:
+==================================================
+[STATUS] started
+To check your network status quickly, dial star
+ one
+ zero
+ three
+,
+ which
+ is
+ toll
+-free
+.
+ Would
+ you
+ like
+ me
+ to
+ walk
+ you
+ through
+ it
+?
+
+
+[waiting for transcript...]
+
+[TRANSCRIPT] (lang=en, prob=N/A):
+  "My phone is not receiving any incoming calls or messages. Can you check if there is any network issue or restriction on my number? Please verify my service status and help me fix this problem. If my SIM is inactive or blocked, guide me on how to restore connectivity quickly."
+[HEARD] (whisper): My phone is not receiving any incoming calls or messages. Can you check if there is any network issue or restriction on my number? Please verify my service status and help me fix this problem. If my SIM is inactive or blocked, guide me on how to restore connectivity quickly.
+==================================================
+SUMMARY:
+  Detected language: en
+  Heard (whisper): My phone is not receiving any incoming calls or messages. Can you check if there is any network issue or restriction on my number? Please verify my service status and help me fix this problem. If my SIM is inactive or blocked, guide me on how to restore connectivity quickly.
+  Response: To check your network status quickly, dial star one zero three, which is toll-free. Would you like me to walk you through it?
+==================================================
+ok=True
+elapsed_ms=3808.4
+finished_at_unix=1778056702.1423333
+
+run_id=4fe42ac4-5f5d-474d-abce-15929fd2621d
+started_at_unix=1778056702.1424546
+audio_file=english_audio_style_71.wav
+server=ws://localhost:8000/v1/realtime
+lang=en
+
+Connecting to ws://localhost:8000/v1/realtime...
+Connected!
+Sent config (language=en)
+Config ack: {"type":"config_ack","tools_registered":0,"session_id":"327ab448-0a1e-48c6-9c19-a5790bc941c4"}
+Sent audio (976456 bytes base64)
+Sent process command
+
+==================================================
+RESPONSES:
+==================================================
+[STATUS] started
+What seems to be the issue, let me
+ check
+ your
+ account
+ details
+ to
+ assist
+ you
+ better
+.
+ Can
+ you
+ please
+ tell
+ me
+ your
+ MT
+N
+ number
+?
+
+
+[waiting for transcript...]
+
+[TRANSCRIPT] (lang=en, prob=N/A):
+  "My phone balance shows some issue. Can you help me check my current balance and recent usage? I am unable to see correct details on my account. Please verify my number and provide the latest status. If there is an error, guide me to fix it or contact support quickly."
+[HEARD] (whisper): My phone balance shows some issue. Can you help me check my current balance and recent usage? I am unable to see correct details on my account. Please verify my number and provide the latest status. If there is an error, guide me to fix it or contact support quickly.
+==================================================
+SUMMARY:
+  Detected language: en
+  Heard (whisper): My phone balance shows some issue. Can you help me check my current balance and recent usage? I am unable to see correct details on my account. Please verify my number and provide the latest status. If there is an error, guide me to fix it or contact support quickly.
+  Response: What seems to be the issue, let me check your account details to assist you better. Can you please tell me your MTN number?
+==================================================
+ok=True
+elapsed_ms=4134.0
+finished_at_unix=1778056706.2771366
+
+run_id=7084ba52-0567-45a1-b183-b0d1df18e4f2
+started_at_unix=1778056706.2772534
+audio_file=english_audio_style_none.wav
+server=ws://localhost:8000/v1/realtime
+lang=en
+
+Connecting to ws://localhost:8000/v1/realtime...
+Connected!
+Sent config (language=en)
+Config ack: {"type":"config_ack","tools_registered":0,"session_id":"95409466-6c0c-4c24-926b-ae7390a5006e"}
+Sent audio (604196 bytes base64)
+Sent process command
+
+==================================================
+RESPONSES:
+==================================================
+[STATUS] started
+To verify your account status quickly, could you
+ please
+ provide
+ me
+ with
+ your
+ MT
+N
+ phone
+ number
+?
+
+
+[waiting for transcript...]
+
+[TRANSCRIPT] (lang=en, prob=N/A):
+  "My phone balance shows some issue. Can you help me check my current balance and recent usage? I am unable to see correct details on my account. Please verify my number and provide the latest status. If there is an error, guide me to fix it or contact support quickly."
+[HEARD] (whisper): My phone balance shows some issue. Can you help me check my current balance and recent usage? I am unable to see correct details on my account. Please verify my number and provide the latest status. If there is an error, guide me to fix it or contact support quickly.
+==================================================
+SUMMARY:
+  Detected language: en
+  Heard (whisper): My phone balance shows some issue. Can you help me check my current balance and recent usage? I am unable to see correct details on my account. Please verify my number and provide the latest status. If there is an error, guide me to fix it or contact support quickly.
+  Response: To verify your account status quickly, could you please provide me with your MTN phone number?
+==================================================
+ok=True
+elapsed_ms=3776.3
+finished_at_unix=1778056710.0542188
+
+run_id=a45faa28-92f3-49f9-821a-ec9211f7504f
+started_at_unix=1778056710.0543344
+audio_file=english_hello.wav
+server=ws://localhost:8000/v1/realtime
+lang=en
+
+Connecting to ws://localhost:8000/v1/realtime...
+Connected!
+Sent config (language=en)
+Config ack: {"type":"config_ack","tools_registered":0,"session_id":"c340c4bb-edff-49d2-b842-41d8b9d9d5ac"}
+Sent audio (107580 bytes base64)
+Sent process command
+
+==================================================
+RESPONSES:
+==================================================
+[STATUS] started
+It seems like we got cut off. Can
+ you
+ please
+ repeat
+ that
+?
+
+
+[waiting for transcript...]
+
+[TRANSCRIPT] (lang=en, prob=N/A):
+  "Hello Can, you hear me?"
+[HEARD] (whisper): Hello Can, you hear me?
+==================================================
+SUMMARY:
+  Detected language: en
+  Heard (whisper): Hello Can, you hear me?
+  Response: It seems like we got cut off. Can you please repeat that?
+==================================================
+ok=True
+elapsed_ms=3430.3
+finished_at_unix=1778056713.4852386
+
+run_id=a1466c32-d187-4c50-ad70-1e617009afd4
+started_at_unix=1778056713.4853601
+audio_file=english_kashish.wav
+server=ws://localhost:8000/v1/realtime
+lang=en
+
+Connecting to ws://localhost:8000/v1/realtime...
+Connected!
+Sent config (language=en)
+Config ack: {"type":"config_ack","tools_registered":0,"session_id":"31dbf5e2-ea7f-428e-a5fb-dc1b91971bf0"}
+Sent audio (2932840 bytes base64)
+Sent process command
+
+==================================================
+RESPONSES:
+==================================================
+[STATUS] started
+To set up your SIM card services, I'll
+ need
+ some
+ details
+ from
+ you
+.
+ Can
+ you
+ please
+ tell
+ me
+ your
+ MT
+N
+ phone
+ number
+?
+
+
+[waiting for transcript...]
+
+[TRANSCRIPT] (lang=en, prob=N/A):
+  "Hello, can you help me with setting up the application for your sim card service? I'm trying to get started but I'm not sure about the correct steps. Would you please guide me through the process?"
+[HEARD] (whisper): Hello, can you help me with setting up the application for your sim card service? I'm trying to get started but I'm not sure about the correct steps. Would you please guide me through the process?
+==================================================
+SUMMARY:
+  Detected language: en
+  Heard (whisper): Hello, can you help me with setting up the application for your sim card service? I'm trying to get started but I'm not sure about the correct steps. Would you please guide me through the process?
+  Response: To set up your SIM card services, I'll need some details from you. Can you please tell me your MTN phone number?
+==================================================
+ok=True
+elapsed_ms=3830.7
+finished_at_unix=1778056717.317007
+
+run_id=fb299917-dbd4-40ee-a04e-9b52c50335ff
+started_at_unix=1778056717.3171225
+audio_file=hausa_audio.wav
+server=ws://localhost:8000/v1/realtime
+lang=ha
+
+Connecting to ws://localhost:8000/v1/realtime...
+Connected!
+Sent config (language=ha)
+Config ack: {"type":"config_ack","tools_registered":0,"session_id":"211dc0f7-f52c-4ab4-8f20-cf4b17cb6941"}
+Sent audio (221904 bytes base64)
+Sent process command
+
+==================================================
+RESPONSES:
+==================================================
+[STATUS] started
+[RESPONSE_HA]: Na gode ya
+ zo
+ mu
+ t
+aim
+aka
+ 
+
+[
+RESP
+ONSE
+_EN
+]:
+ I
+'m
+ happy
+ to
+ assist
+ you
+
+
+[waiting for transcript...]
+
+[TRANSCRIPT] (lang=ha, prob=N/A):
+  "Zaku ia taimaka mini da saita aikacai ketsengkatin sim."
+[HEARD] (whisper): Zaku ia taimaka mini da saita aikacai ketsengkatin sim.
+==================================================
+SUMMARY:
+  Detected language: ha
+  Heard (whisper): Zaku ia taimaka mini da saita aikacai ketsengkatin sim.
+  Response: [RESPONSE_HA]: Na gode ya zo mu taimaka 
+[RESPONSE_EN]: I'm happy to assist you
+==================================================
+ok=True
+elapsed_ms=3674.0
+finished_at_unix=1778056720.9917653
+
+run_id=d851029b-6629-41e0-9e60-673609e7346f
+started_at_unix=1778056720.9918928
+audio_file=hausa_long.wav
+server=ws://localhost:8000/v1/realtime
+lang=ha
+
+Connecting to ws://localhost:8000/v1/realtime...
+Connected!
+Sent config (language=ha)
+Config ack: {"type":"config_ack","tools_registered":0,"session_id":"b9449426-a5ec-4328-8d55-79f583e7b2b1"}
+Sent audio (452616 bytes base64)
+Sent process command
+
+==================================================
+RESPONSES:
+==================================================
+[STATUS] started
+[RESPONSE_HA]: Na gask
+iya
+ ne
+ domin
+ k
+ulla
+ da
+ za
+ ku
+ t
+aim
+aka
+ a
+iki
+?
+
+[
+RESP
+ONSE
+_EN
+]:
+ What
+ seems
+ to
+ be
+ your
+ problem
+ with
+ our
+ services
+ today
+?
+
+
+[waiting for transcript...]
+
+[TRANSCRIPT] (lang=ha, prob=N/A):
+  "Mauni nkuinuwae tena nunakuskuri. Dona la kataimaka kata batari dainihin mauni inakuma kagiara idana kwa imatsala."
+[HEARD] (whisper): Mauni nkuinuwae tena nunakuskuri. Dona la kataimaka kata batari dainihin mauni inakuma kagiara idana kwa imatsala.
+==================================================
+SUMMARY:
+  Detected language: ha
+  Heard (whisper): Mauni nkuinuwae tena nunakuskuri. Dona la kataimaka kata batari dainihin mauni inakuma kagiara idana kwa imatsala.
+  Response: [RESPONSE_HA]: Na gaskiya ne domin kulla da za ku taimaka aiki?
+[RESPONSE_EN]: What seems to be your problem with our services today?
+==================================================
+ok=True
+elapsed_ms=3710.3
+finished_at_unix=1778056724.702852
+
+run_id=84b4b6b4-5d7f-45f7-958f-cedb3ad8fab7
+started_at_unix=1778056724.7029753
+audio_file=hausa_short.wav
+server=ws://localhost:8000/v1/realtime
+lang=ha
+
+Connecting to ws://localhost:8000/v1/realtime...
+Connected!
+Sent config (language=ha)
+Config ack: {"type":"config_ack","tools_registered":0,"session_id":"68ef11e6-8a14-43bd-bd58-180e0c1e36fc"}
+Sent audio (172864 bytes base64)
+Sent process command
+
+==================================================
+RESPONSES:
+==================================================
+[STATUS] started
+[RESPONSE_HA]: Na san ka
+,
+ men
+ene
+ z
+aka
+ i
+ya
+ t
+aim
+ak
+inka
+ a
+ y
+au
+?
+
+[
+RESP
+ONSE
+_EN
+]:
+ Hello
+,
+ how
+ can
+ I
+ assist
+ you
+ today
+?
+
+
+[waiting for transcript...]
+
+[TRANSCRIPT] (lang=ha, prob=N/A):
+  "Weataba taka dakira, zakaiya taimakamin,"
+[HEARD] (whisper): Weataba taka dakira, zakaiya taimakamin,
+==================================================
+SUMMARY:
+  Detected language: ha
+  Heard (whisper): Weataba taka dakira, zakaiya taimakamin,
+  Response: [RESPONSE_HA]: Na san ka, menene zaka iya taimakinka a yau?
+[RESPONSE_EN]: Hello, how can I assist you today?
+==================================================
+ok=True
+elapsed_ms=3656.6
+finished_at_unix=1778056728.3602269

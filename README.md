@@ -57,6 +57,13 @@ Models (Hugging Face) are loaded at startup and cached under `/app/model_cache` 
 ```bash
 cd Ultravox-host
 uv sync --no-dev
+export MODEL_NAME=vaghawan/ultravox-mix-data-weights-projector-encoder-best
+# If a local checkpoint exists at `subset/checkpoint-13500`, the server will auto-use it.
+# To force a specific local path, set MODEL_PATH explicitly:
+# export MODEL_PATH=/absolute/or/relative/path/to/subset/checkpoint-13500
+# Alternatively, you can put `SUBSET_PATH=...` (or `MODEL_PATH=...`) in a `.env` file.
+# If your HF repo contains a subfolder named `checkpoint-13500`, you can use:
+# SUBSET_PATH=checkpoint-13500
 uv run python hausa_llm_server.py --host 0.0.0.0 --port 8000
 ```
 
@@ -196,6 +203,7 @@ First startup can be slow while models are downloaded and cached on the PVC.
 ## Configuration
 
 - **Env / model:** Edit `k8s/configmap.yaml` (e.g. `MODEL_NAME`, `N_GPU`, `WHISPER_MODEL`). Re-apply with `kubectl apply -f k8s/configmap.yaml` and restart the deployment if needed.
+- **Hugging Face token:** Provide `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` via a **Kubernetes Secret** (not a ConfigMap) if you need private model access.
 - **Ingress host / TLS:** Edit `k8s/ingress.yaml` (host, TLS block). Re-apply with `kubectl apply -f k8s/ingress.yaml`.
 - **Image / ACR:** If you use a different ACR or image name, update the image in `k8s/deployment.yaml` and the ACR name in `build.sh` and `load-and-push.sh`.
 

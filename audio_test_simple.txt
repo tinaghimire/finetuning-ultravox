@@ -1,0 +1,103 @@
+audio_file: english_audio.wav
+Transcript: I was wondering if you could tell me a bit more about what it's like to live and work there.
+Heard: I was wondering if you could tell me a bit more about what it's like to live and work there.
+Response: Lagos is our economic hub, offering great career opportunities and lifestyle options, Got it. What brings you to Lagos?
+
+
+
+
+audio_file: english_audio_style_100.wav
+Transcript: My phone is not receiving any incoming calls or messages. Can you check if there is any network issue or restriction on my number? Please verify my service status and help me fix this problem. If my SIM is inactive or blocked, guide me on how to restore connectivity quickly.
+Heard: My phone is not receiving any incoming calls or messages. Can you check if there is any network issue or restriction on my number? Please verify my service status and help me fix this problem. If my SIM is inactive or blocked, guide me on how to restore connectivity quickly.
+Response: To check your network status quickly, dial star one zero three, which is toll-free. Would you like me to walk you through it?
+
+
+
+
+audio_file: english_audio_style_71.wav
+Transcript: My phone balance shows some issue. Can you help me check my current balance and recent usage? I am unable to see correct details on my account. Please verify my number and provide the latest status. If there is an error, guide me to fix it or contact support quickly.
+Heard: My phone balance shows some issue. Can you help me check my current balance and recent usage? I am unable to see correct details on my account. Please verify my number and provide the latest status. If there is an error, guide me to fix it or contact support quickly.
+Response: What seems to be the issue, let me check your account details to assist you better. Can you please tell me your MTN number?
+
+
+
+
+audio_file: english_audio_style_none.wav
+Transcript: My phone balance shows some issue. Can you help me check my current balance and recent usage? I am unable to see correct details on my account. Please verify my number and provide the latest status. If there is an error, guide me to fix it or contact support quickly.
+Heard: My phone balance shows some issue. Can you help me check my current balance and recent usage? I am unable to see correct details on my account. Please verify my number and provide the latest status. If there is an error, guide me to fix it or contact support quickly.
+Response: To verify your account status quickly, could you please provide me with your MTN phone number?
+
+
+
+
+audio_file: english_hello.wav
+Transcript: Hello Can, you hear me?
+Heard: Hello Can, you hear me?
+Response: It seems like we got cut off. Can you please repeat that?
+
+
+
+
+audio_file: english_kashish.wav
+Transcript: Hello, can you help me with setting up the application for your sim card service? I'm trying to get started but I'm not sure about the correct steps. Would you please guide me through the process?
+Heard: Hello, can you help me with setting up the application for your sim card service? I'm trying to get started but I'm not sure about the correct steps. Would you please guide me through the process?
+Response: To set up your SIM card services, I'll need some details from you. Can you please tell me your MTN phone number?
+
+
+
+
+audio_file: hausa_audio.wav
+Transcript: Zaku ia taimaka mini da saita aikacai ketsengkatin sim.
+Heard: Zaku ia taimaka mini da saita aikacai ketsengkatin sim.
+Response: [RESPONSE_HA]: Na gode ya zo mu taimaka [RESPONSE_EN]: I'm happy to assist you
+
+
+
+
+audio_file: hausa_long.wav
+Transcript: Mauni nkuinuwae tena nunakuskuri. Dona la kataimaka kata batari dainihin mauni inakuma kagiara idana kwa imatsala.
+Heard: Mauni nkuinuwae tena nunakuskuri. Dona la kataimaka kata batari dainihin mauni inakuma kagiara idana kwa imatsala.
+Response: [RESPONSE_HA]: Na gaskiya ne domin kulla da za ku taimaka aiki? [RESPONSE_EN]: What seems to be your problem with our services today?
+
+
+
+
+audio_file: hausa_short.wav
+Transcript: Weataba taka dakira, zakaiya taimakamin,
+Heard: Weataba taka dakira, zakaiya taimakamin,
+Response: [RESPONSE_HA]: Na san ka, menene zaka iya taimakinka a yau? [RESPONSE_EN]: Hello, how can I assist you today?
+
+
+===============================================
+
+Translation
+
+Zaku ia taimaka mini da saita aikacai ketsengkatin sim.
+Can you help me set up my sim card.
+
+Na gode ya zo mu taimaka [RESPONSE_EN]: I'm happy to assist you
+Thank you for coming to help [RESPONSE_EN]: I'm happy to assist you
+
+===============================================
+
+Wayata ba ta karɓar kira, za ka iya taimaka min?
+My phone is not receiving calls, can you help me?
+
+Weataba taka dakira, zakaiya taimakamin,
+Please call me, can you help me,
+
+Na san ka, menene zaka iya taimakinka a yau?
+I know you, what can I help you with today?
+
+===============================================
+
+Ma’aunin kuɗin wayata yana nuna kuskure. Don Allah ka taimaka ka tabbatar da ainihin ma’auni na kuma ka gyara idan akwai matsala.
+My phone bill is showing an error. Please help me verify my actual bill and correct it if there is a problem.
+
+Mauni nkuinuwae tena nunakuskuri. Dona la kataimaka kata batari dainihin mauni inakuma kagiara idana kwa imatsala.
+The bill is showing an error. Please help me with the actual bill and correct it if there is a problem.
+
+Na gaskiya ne domin kulla da za ku taimaka aiki? [RESPONSE_EN]: What seems to be your problem with our services today?
+Is it true that you are going to help me? [RESPONSE_EN]: What seems to be your problem with our services today?
+
+===============================================
